@@ -125,11 +125,23 @@ jobs:
           ref: ${{ inputs.tools_ref }}
           path: .bpt-tools
           sparse-checkout: dolibarr-products-to-jekyll
+      - name: Look for a system Python 3.9+ (self-hosted runners have no tool cache)
+        id: syspy
+        run: |
+          if command -v python3 >/dev/null && python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)'; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-python@v5
+        if: ${{ steps.syspy.outputs.ok != 'true' }}
         with:
           python-version: '3.11'
-      - name: Install Pillow (photo shrinking)
-        run: python -m pip install --quiet pillow
+      - name: Python environment (Pillow is optional: photos are kept at full size without it)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/dolvenv"
+          "$RUNNER_TEMP/dolvenv/bin/python" -m pip install --quiet pillow || echo "::warning::Pillow not installed: photos will not be shrunk"
+          echo "$RUNNER_TEMP/dolvenv/bin" >> "$GITHUB_PATH"
       - name: Sync
         id: sync
         env:
