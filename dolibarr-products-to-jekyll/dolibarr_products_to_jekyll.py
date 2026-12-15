@@ -56,6 +56,7 @@ MODES = {
              "layout": "shop-product", "include": "", "category": "boutique"},
 }
 MAX_PRICE = 1_000_000
+MIN_PRICE = 0.01                                                            # a price that rounds to 0 cents is never published
 EXIT_GUARD, EXIT_COLLISION, EXIT_API, EXIT_APPLY = 3, 4, 5, 6
 CTRL_RE = re.compile('[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff\ufffe\uffff]')   # what YAML refuses, plus line separators
 
@@ -279,12 +280,15 @@ def sync(api, site: Path, lang: str, apply: bool, images: bool, prune: bool, mar
     # ---- plan phase: decide everything and run the guards before the first write ----
     to_mark = [p for p in rows if mark and markable(p)]
     res["marked"] = [opt(p, "public_ref") for p in to_mark]
-    selected = [p for p in rows if wants_site(p, publish_field, publish_values, shop) or p in to_mark]
     res["skipped"] = []
+    selected = [p for p in rows if wants_site(p, publish_field, publish_values, shop) or p in to_mark]
+    for p in [p for p in selected if not str(p.get("id", "")).isdigit()]:
+        res["skipped"].append(f"{p.get('ref')}: no Dolibarr id")
+    selected = [p for p in selected if str(p.get("id", "")).isdigit()]
     if shop:                                                               # a product without a price must never be sold for 0
         priced = []
         for p in selected:
-            if 0 < to_float(opt(p, "website_price") or p.get("price_ttc") or p.get("price")) <= MAX_PRICE:
+            if MIN_PRICE <= round(to_float(opt(p, "website_price") or p.get("price_ttc") or p.get("price")), 2) <= MAX_PRICE:
                 priced.append(p)
             else:
                 res["skipped"].append(f"{p.get('ref')}: no usable price")
@@ -296,6 +300,12 @@ def sync(api, site: Path, lang: str, apply: bool, images: bool, prune: bool, mar
         if s in seen:
             raise GuardError(EXIT_COLLISION, f"two products share the page name {s}.md ({seen[s].get('ref')} and {p.get('ref')})")
         seen[s] = p
+    keys: dict[str, str] = {}
+    for s_, p in seen.items():
+        k = str(p.get("ref") if shop else (opt(p, "public_ref") or p.get("ref")))
+        if k in keys:
+            raise GuardError(EXIT_COLLISION, f"two products share the SKU {k} ({keys[k]} and {s_}): fix it in Dolibarr, nothing was written")
+        keys[k] = s_
     if len(seen) < min_products:
         raise GuardError(EXIT_GUARD, f"only {len(seen)} product(s) selected, --min-products is {min_products}: refusing to continue")
     existing = sorted(coll.glob("*.md")) if coll.exists() else []
@@ -372,12 +382,26 @@ def _apply(api, site, lang, apply, images, collection, layout, currency, include
                 stamp = f"{d.get('size', '')}:{d.get('date', '')}"
                 dest = sdir / n
                 if apply and (not dest.exists() or (n in manifest and manifest[n] != stamp)):
-                    atomic_write(dest, shrink(api.download(p["ref"], n), max_image_px))
+                    try:
+                        atomic_write(dest, shrink(api.download(p["ref"], n), max_image_px))
+                    except (OSError, http.client.HTTPException, ValueError) as e:      # one bad photo must not block every other price and page
+                        res["skipped"].append(f"{p.get('ref')}: photo {n} not downloaded ({type(e).__name__})")
+                        out(f"[SKIP ] photo {n} of {p.get('ref')}: {type(e).__name__}")
+                        if not dest.exists():
+                            imgs.remove(f"/assets/products/{s}/{n}")
+                        continue
                     manifest[n] = stamp
                     res["images"] += 1
                     changed = True
                 elif apply and n not in manifest:                          # photo from before the manifest existed: remember it from now on
                     manifest[n] = stamp
+                    changed = True
+            if apply and shop:                                              # a photo removed in Dolibarr leaves the site too (manifest entries only)
+                current = {d.get("name", "") for d in docs.get(s, [])}
+                for n in [n for n in manifest if n not in current]:
+                    if Path(n).name == n and (sdir / n).is_file() and not (sdir / n).is_symlink():
+                        (sdir / n).unlink()
+                    del manifest[n]
                     changed = True
             if apply and changed and shop:                              # resale keeps its historical layout: photos only, no manifest
                 atomic_write(manifest_path, json.dumps(manifest, sort_keys=True, indent=1) + "\n")
