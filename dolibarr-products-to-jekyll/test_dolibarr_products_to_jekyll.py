@@ -327,13 +327,11 @@ def test_a_failing_documents_call_stops_before_any_write(tmp_path):
 
 
 def test_a_failure_while_writing_is_reported_as_partial_exit_6(tmp_path, monkeypatch):
-    class Boom(Fake):
-        def documents(self, pid): return [{"name": "a.jpg", "size": "1", "date": "d"}]
-        def download(self, ref, name): raise m.urllib.error.HTTPError("u", 500, "err", {}, None)
-    monkeypatch.setattr(m, "Dolibarr", lambda url, key: Boom([shop_prod(1, "Robe")]))
+    monkeypatch.setattr(m, "Dolibarr", lambda url, key: Fake([shop_prod(1, "Robe")]))
+    monkeypatch.setattr(m, "atomic_write", lambda path, text: (_ for _ in ()).throw(PermissionError("disk is read-only")))
     monkeypatch.setenv("DOLIBARR_URL", "https://x.example")
     monkeypatch.setenv("DOLIBARR_API_KEY", "k")
-    assert m.main(["--site-dir", str(tmp_path), "--mode", "shop", "--images", "--apply"]) == m.EXIT_APPLY
+    assert m.main(["--site-dir", str(tmp_path), "--mode", "shop", "--apply"]) == m.EXIT_APPLY
 
 
 def test_truncated_response_is_exit_5_not_a_traceback(tmp_path, monkeypatch):
@@ -458,3 +456,51 @@ def test_summary_lists_skipped_products():
 def test_no_tmp_file_is_left_visible(tmp_path):
     shop(tmp_path, [shop_prod(1, "Robe")])
     assert [p for p in tmp_path.rglob("*") if p.name.endswith(".tmp")] == []
+
+
+def test_price_that_rounds_to_zero_cents_is_skipped(tmp_path):
+    r = shop(tmp_path, [shop_prod(1, "Robe", price_ttc="0.001"), shop_prod(2, "Jupe")])
+    assert r["published"] == 1 and len(r["skipped"]) == 1
+
+
+def test_one_failing_photo_does_not_block_the_run(tmp_path):
+    class Docs(Fake):
+        def documents(self, pid): return [{"name": "bad.jpg", "size": "1", "date": "d"}] if pid == "1" else [{"name": "ok.jpg", "size": "1", "date": "d"}]
+        def download(self, ref, name):
+            if name == "bad.jpg":
+                raise m.urllib.error.HTTPError("u", 500, "err", {}, None)
+            return b"x"
+    rows = [shop_prod(1, "Robe"), shop_prod(2, "Jupe", price_ttc="30")]
+    r = m.sync(Docs(rows), tmp_path, "fr", True, True, False, False, "_products/dolibarr/{lang}", "shop-product", "EUR", "", mode="shop",
+               out=lambda s: None, data_file="_data/d.json")
+    d = json.loads((tmp_path / "_data/d.json").read_text())["products"]
+    assert d["MBF-002"]["price_cents"] == 3000 and r["published"] == 2 and any("bad.jpg" in x for x in r["skipped"])
+    assert "image:" not in (tmp_path / "_products/dolibarr/fr/mbf-001-robe.md").read_text()
+
+
+def test_duplicate_sku_stops(tmp_path):
+    a, b = shop_prod(1, "Robe"), shop_prod(2, "Jupe")
+    b["ref"] = a["ref"]
+    with pytest.raises(m.GuardError):
+        shop(tmp_path, [a, b])
+
+
+def test_product_without_id_is_skipped_not_a_crash(tmp_path):
+    p = shop_prod(1, "Robe")
+    del p["id"]
+    r = shop(tmp_path, [p, shop_prod(2, "Jupe")])
+    assert r["published"] == 1 and any("no Dolibarr id" in x for x in r["skipped"])
+
+
+def test_photo_removed_in_dolibarr_leaves_the_site(tmp_path):
+    class Docs(Fake):
+        names = ["a.jpg", "b.jpg"]
+        def documents(self, pid): return [{"name": n, "size": "1", "date": "d"} for n in Docs.names]
+    args = dict(apply=True, images=True, prune=False, mark=False, collection="_products/dolibarr/{lang}", layout="shop-product", currency="EUR",
+                include="", out=lambda s: None, mode="shop")
+    api = Docs([shop_prod(1, "Robe")])
+    m.sync(api, tmp_path, "fr", **args)
+    Docs.names = ["a.jpg"]
+    m.sync(api, tmp_path, "fr", **args)
+    d = tmp_path / "assets/products/mbf-001-robe"
+    assert (d / "a.jpg").exists() and not (d / "b.jpg").exists()
