@@ -195,10 +195,10 @@ def test_min_products_guard(tmp_path):
 
 
 def test_liquid_in_a_description_cannot_run(tmp_path):
-    shop(tmp_path, [shop_prod(1, "Robe", description="Promo {{ site.secret }} {% include x %} {% endraw %}")])
-    t = next((tmp_path / "_products/dolibarr/fr").glob("*.md")).read_text()
-    body = t.split("---\n", 2)[2]
-    assert body.strip().startswith("{% raw %}") and body.strip().endswith("{% endraw %}") and body.count("endraw") == 1
+    for hostile in ("Promo {{ site.secret }} {% include x %} {% endraw %}", "{% endr{% endraw %}aw %}{{ site.github }}", "{# c #}{%- raw -%}"):
+        shop(tmp_path, [shop_prod(1, "Robe", description=hostile)], force_prune=True)
+        body = next((tmp_path / "_products/dolibarr/fr").glob("*.md")).read_text().split("---\n", 2)[2]
+        assert "{%" not in body and "{{" not in body and "{#" not in body and "&#123;" in body
 
 
 def test_front_matter_is_valid_yaml_for_awkward_titles(tmp_path):
@@ -264,3 +264,114 @@ def test_custom_publish_field_still_works(tmp_path):
     rows[0]["array_options"] = {"options_website_publish": "oui"}
     rows[1]["array_options"] = {"options_website_publish": "0"}
     assert shop(tmp_path, rows, publish_field="website_publish", publish_values=("1", "oui"))["published"] == 1
+
+
+def test_resale_page_is_byte_identical_to_the_original_script():
+    golden = (Path(__file__).parent / "golden_resale_r44.md").read_text()
+    imgs = ["/assets/products/x/MAT-1-01.jpg", "/assets/products/x/MAT-1-02.jpg"]
+    assert m.render(ROWS()[0], "fr", imgs, "resale-product", "EUR", "common/ecommerce/resale-product.html") == golden
+
+
+def test_hostile_refs_cannot_write_outside_the_site(tmp_path):
+    site = tmp_path / "site"
+    site.mkdir()
+    bad = shop_prod(1, "Robe")
+    bad["array_options"]["options_public_ref"] = "../../../evil"
+    shop(site, [bad], images=False)
+    assert not (tmp_path / "evil-robe.md").exists()
+    assert [p.relative_to(site).parts[0] for p in site.rglob("*.md")] == ["_products"]
+    assert m.page_slug(bad) == "evil-robe"
+
+
+def test_hostile_photo_name_is_skipped(tmp_path):
+    class Docs(Fake):
+        def documents(self, pid): return [{"name": "../../x.jpg"}, {"name": ".hidden.jpg"}, {"name": "ok.jpg", "size": "1", "date": "d"}]
+    api = Docs([shop_prod(1, "Robe")])
+    m.sync(api, tmp_path, "fr", True, True, False, False, "_products/dolibarr/{lang}", "shop-product", "EUR", "", mode="shop", out=lambda s: None)
+    assert sorted(x.name for x in (tmp_path / "assets/products").rglob("*.jpg")) == ["ok.jpg"] and not (tmp_path / "x.jpg").exists()
+
+
+def test_shop_skips_products_without_a_price(tmp_path):
+    r = shop(tmp_path, [shop_prod(1, "Gratuit", price="0", price_ttc="0"), shop_prod(2, "Robe")])
+    assert r["published"] == 1 and r["skipped"] == ["MBF-001: no price"]
+    assert "MBF-001" not in json.loads((tmp_path / "_data/dolibarr_products.json").read_text())["products"]
+
+
+def test_data_file_cannot_collapse(tmp_path):
+    shop(tmp_path, [shop_prod(i, f"Robe {i}") for i in range(1, 6)], prune=False)
+    with pytest.raises(m.GuardError):
+        shop(tmp_path, [], prune=False)
+    assert len(json.loads((tmp_path / "_data/dolibarr_products.json").read_text())["products"]) == 5
+
+
+def test_mark_is_refused_in_shop_mode(tmp_path, monkeypatch):
+    monkeypatch.setenv("DOLIBARR_URL", "https://x.example")
+    monkeypatch.setenv("DOLIBARR_API_KEY", "k")
+    with pytest.raises(SystemExit):
+        m.main(["--site-dir", str(tmp_path), "--mode", "shop", "--mark"])
+
+
+def test_control_characters_are_stripped_from_front_matter(tmp_path):
+    shop(tmp_path, [shop_prod(1, "Robe\x7f\u2028rouge\x85")])
+    t = next((tmp_path / "_products/dolibarr/fr").glob("*.md")).read_text()
+    assert "\x7f" not in t and "\u2028" not in t and "\x85" not in t
+
+
+def test_a_failing_documents_call_stops_instead_of_dropping_photos(tmp_path):
+    class Boom(Fake):
+        def documents(self, pid): raise m.urllib.error.HTTPError("u", 500, "err", {}, None)
+    with pytest.raises(m.ApplyError):
+        m.sync(Boom([shop_prod(1, "Robe")]), tmp_path, "fr", True, True, False, False, "_products/dolibarr/{lang}", "shop-product", "EUR", "",
+               mode="shop", out=lambda s: None)
+
+
+def test_a_failure_while_writing_is_reported_as_partial_exit_6(tmp_path, monkeypatch):
+    class Boom(Fake):
+        def documents(self, pid): raise m.urllib.error.HTTPError("u", 500, "err", {}, None)
+    monkeypatch.setattr(m, "Dolibarr", lambda url, key: Boom([shop_prod(1, "Robe")]))
+    monkeypatch.setenv("DOLIBARR_URL", "https://x.example")
+    monkeypatch.setenv("DOLIBARR_API_KEY", "k")
+    assert m.main(["--site-dir", str(tmp_path), "--mode", "shop", "--images", "--apply"]) == m.EXIT_APPLY
+
+
+def test_marker_must_be_the_second_line(tmp_path):
+    coll = tmp_path / "_products/dolibarr/fr"
+    coll.mkdir(parents=True)
+    (coll / "handmade.md").write_text(f"---\ntitle: mine\n---\nI quote {m.MARK} in my text\n")
+    (coll / "old-0.md").write_text(f"---\n{m.MARK}\n---\n")
+    shop(tmp_path, [shop_prod(1, "Robe"), shop_prod(2, "Jupe")], max_prune_ratio=1)
+    assert (coll / "handmade.md").exists() and not (coll / "old-0.md").exists()
+
+
+def test_prune_does_not_follow_symlinked_photo_folders(tmp_path):
+    coll = tmp_path / "_products/dolibarr/fr"
+    coll.mkdir(parents=True)
+    (coll / "old-0.md").write_text(f"---\n{m.MARK}\n---\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / ".sync.json").write_text("{}")
+    (outside / "keep.jpg").write_text("x")
+    (tmp_path / "assets/products").mkdir(parents=True)
+    (tmp_path / "assets/products/old-0").symlink_to(outside)
+    shop(tmp_path, [shop_prod(1, "Robe"), shop_prod(2, "Jupe")], max_prune_ratio=1)
+    assert (outside / "keep.jpg").exists() and not (coll / "old-0.md").exists()
+
+
+def test_photo_seen_before_the_manifest_is_remembered(tmp_path):
+    class Docs(Fake):
+        stamp = "a"
+        calls = 0
+        def documents(self, pid): return [{"name": "a.jpg", "size": "1", "date": self.stamp}]
+        def download(self, ref, name):
+            Docs.calls += 1
+            return b"x"
+    api = Docs([shop_prod(1, "Robe")])
+    (tmp_path / "assets/products/mbf-001-robe").mkdir(parents=True)
+    (tmp_path / "assets/products/mbf-001-robe/a.jpg").write_bytes(b"old")
+    args = dict(apply=True, images=True, prune=False, mark=False, collection="_products/dolibarr/{lang}", layout="shop-product", currency="EUR",
+                include="", out=lambda s: None, mode="shop")
+    m.sync(api, tmp_path, "fr", **args)
+    assert Docs.calls == 0
+    Docs.stamp = "b"
+    m.sync(api, tmp_path, "fr", **args)
+    assert Docs.calls == 1

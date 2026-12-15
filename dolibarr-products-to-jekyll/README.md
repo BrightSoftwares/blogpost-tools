@@ -21,13 +21,14 @@ python3 dolibarr_products_to_jekyll.py --site-dir ../my-site --mode shop --lang 
 ## Use it on a new site (3 steps)
 1. In Dolibarr, products to publish have the field **Site web - Jekyll + Stripe - statut = En ligne** (`website_status=listed`). Use another field with `--publish-field` / `--publish-values`.
 2. In the site add a layout named after `--layout` (shop default `shop-product`) that renders `page.sku`, `page.price`, `page.status`, `page.images`. Resale pages render the shared include `common/ecommerce/resale-product.html`.
-3. Call the reusable workflow `.github/workflows/reusable_dolibarr-sync.yml` (daily cron + manual button), see its header for a 15-line caller.
+3. Call the reusable workflow `reusable_dolibarr-sync.yml` (daily cron + manual button; added in the next commit of this series, see its header for a 15-line caller).
 
 ## Rules and safety
 - A product is published when its field holds one of `--publish-values`; in `shop` mode it must also be "en vente" in Dolibarr. Dolibarr is the source of truth.
 - Pages carry `generated_by: dolibarr-products-to-jekyll`; **only those are overwritten or pruned**. A same-name page without the marker is a collision: exit 4, nothing written.
-- Guards run before any write: Dolibarr API error -> exit 5; prune of more than 30 % of the generated pages, or all of them -> exit 3 (`--force-prune` after checking Dolibarr); `--min-products N`.
-- Descriptions are data: Liquid syntax in them is wrapped in `{% raw %}`.
+- Guards run before any write: Dolibarr API error -> exit 5; prune of at least 2 pages AND more than 30 % of the generated pages, or of all of them -> exit 3 (`--force-prune` after checking Dolibarr); the checkout data file cannot shrink the same way; `--min-products N`. A failure while writing -> exit 6 (partial, idempotent: fix and re-run). Shop products without a price are skipped and listed in the summary.
+- Descriptions are data: when they contain Liquid syntax every `{` becomes `&#123;`. Refs and photo names are slugified/validated, and no path may leave the site checkout.
+- `--mark` is resale-only. Resale pages are byte-identical to the previous version of the script (golden test); only two things differ on purpose: pages with Liquid in the description, and the log line shows the Dolibarr ref when there is no public ref.
 - Photos: copied to `assets/products/<slug>/`, re-downloaded only when Dolibarr's size/date changed (shop mode keeps a `.sync.json` manifest), `--max-image-px` shrinks them (needs Pillow, optional).
 - Data file (`--data-file`, shop): `{"products": {SKU: {price_cents, currency, status, stock?, slug, title, permalink, image?}}}`. The checkout function must read the price from it, never from the browser.
 - `--stock-policy track` marks goods with Dolibarr stock <= 0 as `out_of_stock` (default `ignore`: most small shops do not keep Dolibarr stock).
