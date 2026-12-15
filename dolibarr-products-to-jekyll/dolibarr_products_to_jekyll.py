@@ -1,29 +1,40 @@
 #!/usr/bin/env python3
-"""Dolibarr products -> a Jekyll `products` collection. One script for every Jekyll site (stage 1: no payment, buy links to the marketplace ads).
+"""Dolibarr products -> a Jekyll `products` collection. One shared script for every Jekyll site.
 
-Adapted from infra-automation `services/resale-photos/tools/resale/website_sync.py` (flat folder, Stripe links) for sites that keep
-products per language (`_products/<lang>/`) and use shared includes (`jekyll-theme-common-includes`).
+Two modes (same engine, different defaults):
+  resale  (default, eagles-techs.com) stage 1, no payment: each page links OUT to the product's marketplace ads (Vinted, Leboncoin).
+  shop    (modabyflora.com and any shop) publishes the products whose Dolibarr field "Site web - statut" is "En ligne" with price, stock and a
+          checkout SKU; also writes a small JSON data file the site's checkout function reads (never trust a price sent by a browser).
 
-  python3 dolibarr_products_to_jekyll.py --site-dir ../eagles-techs.com --lang fr --list           # what would be published (dry run, default)
-  python3 dolibarr_products_to_jekyll.py --site-dir ... --lang fr --mark --apply                   # website_status=listed for live items with an ad
-  python3 dolibarr_products_to_jekyll.py --site-dir ... --lang fr --apply --images --prune         # write pages + photos, remove stale generated pages
+  python3 dolibarr_products_to_jekyll.py --site-dir ../site --lang fr                                    # dry run (default), resale mode
+  python3 dolibarr_products_to_jekyll.py --site-dir ../site --lang fr --mark --apply                     # resale: website_status=listed for live items with an ad
+  python3 dolibarr_products_to_jekyll.py --site-dir ../site --mode shop --lang fr --apply --images --prune \\
+        --data-file _data/dolibarr_products.json --summary-file sync-summary.md
 
-Selection (explicit, never guessed): products whose Dolibarr extrafield `website_status` is listed, reserved or sold.
-`--mark` is the only thing that sets it: lifecycle listed AND at least one marketplace URL AND not sold. Sold items stay as a "Vendu" page.
-Pages carry `generated_by: dolibarr-products-to-jekyll`; only those are ever overwritten or pruned. Nothing outside the collection is touched.
-The page links OUT to the ads (buy_links). Never put the site address in a marketplace ad (marketplace rules).
-Env: DOLIBARR_URL, DOLIBARR_API_KEY (or DOLIBARR_APIKEY). Python stdlib only; the Dolibarr front rejects the default urllib agent, so a curl agent is sent.
+Selection (explicit, never guessed): a product is published when its extrafield (--publish-field) holds one of --publish-values.
+  resale: website_status in listed, reserved, sold (sold items stay as a "Vendu" page).   shop: website_status = listed ("En ligne") AND the product is "en vente"
+  (any other extrafield works: --publish-field website_publish --publish-values 1,oui).
+Pages carry `generated_by: dolibarr-products-to-jekyll`; only those are ever overwritten or pruned. A page without that marker that has the
+same name is a COLLISION: the run stops (exit 4) and writes nothing. Nothing outside the collection (and assets/products, data file) is touched.
+Safety guards, checked BEFORE any file is written: an API error stops the run (exit 5); a prune that would remove more than --max-prune-ratio
+(default 30 %) of the generated pages, or all of them, stops it (exit 3) unless --force-prune; --min-products N refuses a suspiciously small catalogue.
+Env: DOLIBARR_URL, DOLIBARR_API_KEY (or DOLIBARR_APIKEY). Python stdlib only (Pillow is optional, for --max-image-px); the Dolibarr front
+rejects the default urllib agent, so a curl agent is sent.
+Never put the site address in a marketplace ad (marketplace rules).
 """
 from __future__ import annotations
 
 import argparse
 import base64
 import html
+import io
 import json
 import os
 import re
 import sys
 import unicodedata
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -34,6 +45,23 @@ CONDITION_LABEL = {"fr": {"new": "Neuf", "like_new": "Comme neuf", "good": "Bon 
 BUY_LABEL = {"fr": "Acheter sur {}", "en": "Buy on {}"}
 STATUS = {"listed": "available", "reserved": "reserved", "sold": "sold"}
 IMG_RE = re.compile(r"\.(jpe?g|png|webp)$", re.I)
+TRUE_VALUES = ("1", "true", "yes", "oui", "on")
+# Defaults per mode. The CLI overrides any of them.
+MODES = {
+    "resale": {"publish_field": "website_status", "publish_values": SITE_STATUSES, "collection": "_products/{lang}",
+               "layout": "resale-product", "include": "common/ecommerce/resale-product.html", "category": "occasion"},
+    "shop": {"publish_field": "website_status", "publish_values": ("listed",), "collection": "_products/dolibarr/{lang}",
+             "layout": "shop-product", "include": "", "category": "boutique"},
+}
+EXIT_GUARD, EXIT_COLLISION, EXIT_API = 3, 4, 5
+
+
+class GuardError(Exception):
+    """A safety guard stopped the run before anything was written."""
+
+    def __init__(self, code: int, message: str):
+        super().__init__(message)
+        self.code = code
 
 
 class Dolibarr:
@@ -48,9 +76,15 @@ class Dolibarr:
             return json.load(r)
 
     def products(self) -> list[dict]:
+        """Every product. Any error stops the run (a partial list must never reach the prune step); a 404 on a later page is the end of the list."""
         out, page = [], 0
         while True:
-            rows = self._req("GET", f"/products?limit=100&page={page}&sortfield=t.rowid&sortorder=ASC&includeextrafields=1")
+            try:
+                rows = self._req("GET", f"/products?limit=100&page={page}&sortfield=t.rowid&sortorder=ASC&includeextrafields=1")
+            except urllib.error.HTTPError as e:
+                if e.code == 404 and page > 0:
+                    return out
+                raise
             out += rows
             if len(rows) < 100:
                 return out
@@ -83,7 +117,15 @@ def slugify(text: str) -> str:
 def to_text(raw: str) -> str:
     t = re.sub(r"(?i)<\s*br\s*/?>|</p>|</li>|</div>", "\n", raw or "")
     t = html.unescape(re.sub(r"<[^>]+>", "", t))
+    t = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f  ]", "", t)
     return re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]+\n", "\n", t)).strip()
+
+
+def liquid_safe(text: str) -> str:
+    """A product description is data, never a template: wrap it in {% raw %} when it holds Liquid syntax."""
+    if "{%" in text or "{{" in text or "{#" in text:
+        return "{% raw %}" + re.sub(r"\{%-?\s*endraw\s*-?%\}", "", text) + "{% endraw %}"
+    return text
 
 
 def page_slug(p: dict) -> str:
@@ -92,8 +134,11 @@ def page_slug(p: dict) -> str:
     return f"{ref}-{slugify(title)}".strip("-")
 
 
-def wants_site(p: dict) -> bool:
-    return opt(p, "website_status") in SITE_STATUSES
+def wants_site(p: dict, field: str = "website_status", values=SITE_STATUSES, shop: bool = False) -> bool:
+    v = opt(p, field)
+    if v is None or str(v).strip().lower() not in values:
+        return False
+    return not shop or str(p.get("status", "1")) == "1"          # shop: only products "en vente" in Dolibarr
 
 
 def markable(p: dict) -> bool:
@@ -111,98 +156,236 @@ def buy_links(p: dict, lang: str) -> list[dict]:
     return out
 
 
-def front_matter(p: dict, lang: str, images: list[str], layout: str, currency: str) -> dict:
+def to_float(v, default=0.0) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def front_matter(p: dict, lang: str, images: list[str], layout: str, currency: str, mode: str = "resale", stock_policy: str = "ignore",
+                 permalink: str = "/{lang}/products/{slug}/") -> dict:
     s = page_slug(p)
     price = opt(p, "website_price") or p.get("price_ttc") or p.get("price") or 0
     fm = {"layout": layout, "lang": lang, "title": re.sub(r"\s*[-·]\s*R\d+\s*$", "", p.get("label") or s, flags=re.I),
-          "description": to_text(p.get("description"))[:160].replace("\n", " "), "price": round(float(price), 2), "currency": currency,
-          "product_id": opt(p, "public_ref") or p.get("ref"), "slug": s, "permalink": f"/{lang}/products/{s}/", "category": "occasion",
-          "condition": CONDITION_LABEL[lang].get(opt(p, "item_condition") or ""), "status": STATUS.get(opt(p, "website_status"), "available"),
+          "description": to_text(p.get("description"))[:160].replace("\n", " "), "price": round(to_float(price), 2), "currency": currency,
+          "product_id": opt(p, "public_ref") or p.get("ref"), "slug": s, "permalink": permalink.format(lang=lang, slug=s),
+          "category": opt(p, "website_category") or MODES[mode]["category"],
+          "condition": CONDITION_LABEL[lang].get(opt(p, "item_condition") or ""),
           "dolibarr_id": int(p["id"])}
+    if mode == "shop":
+        goods = str(p.get("type", "0")) == "0"
+        stock = int(to_float(p.get("stock_reel")))
+        fm["sku"] = p.get("ref")
+        fm["status"] = "out_of_stock" if (stock_policy == "track" and goods and stock <= 0) else "available"
+        if stock_policy == "track" and goods:
+            fm["stock"] = max(stock, 0)
+    else:
+        fm["status"] = STATUS.get(opt(p, "website_status"), "available")
+        links = buy_links(p, lang)
+        if links:
+            fm["buy_links"] = links
     if images:
         fm["image"], fm["images"] = images[0], images
-    links = buy_links(p, lang)
-    if links:
-        fm["buy_links"] = links
     return {k: v for k, v in fm.items() if v not in (None, "")}
 
 
-def render(p: dict, lang: str, images: list[str], layout: str, currency: str, include: str) -> str:
-    fm = front_matter(p, lang, images, layout, currency)
+def render(p: dict, lang: str, images: list[str], layout: str, currency: str, include: str, **kw) -> str:
+    fm = front_matter(p, lang, images, layout, currency, **kw)
     lines = ["---", MARK] + [f"{k}: {json.dumps(v, ensure_ascii=False)}" for k, v in fm.items()] + ["---"]
-    return "\n".join(lines) + f"\n\n{to_text(p.get('description'))}\n\n{{% include {include} %}}\n"
+    tail = f"\n\n{{% include {include} %}}\n" if include else "\n"
+    return "\n".join(lines) + f"\n\n{liquid_safe(to_text(p.get('description')))}" + tail
+
+
+def shrink(data: bytes, max_px: int) -> bytes:
+    """Resize a photo to at most max_px on its long side (Pillow optional: without it the original is kept)."""
+    if not max_px:
+        return data
+    try:
+        from PIL import Image
+    except ImportError:
+        return data
+    try:
+        im = Image.open(io.BytesIO(data))
+        fmt = (im.format or "JPEG").upper()
+        if max(im.size) <= max_px and len(data) < 300_000:
+            return data
+        im.thumbnail((max_px, max_px))
+        buf = io.BytesIO()
+        if fmt == "PNG":
+            im.save(buf, "PNG", optimize=True)
+        else:
+            im.convert("RGB").save(buf, "JPEG", quality=82, optimize=True)
+        return buf.getvalue() if len(buf.getvalue()) < len(data) else data
+    except Exception:
+        return data
+
+
+def atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
 
 
 def sync(api, site: Path, lang: str, apply: bool, images: bool, prune: bool, mark: bool, collection: str, layout: str, currency: str,
-         include: str, out=print) -> dict:
+         include: str, out=print, *, mode: str = "resale", publish_field: str | None = None, publish_values=None, stock_policy: str = "ignore",
+         permalink: str = "/{lang}/products/{slug}/", data_file: str | None = None, max_prune_ratio: float = 0.3, force_prune: bool = False,
+         min_products: int = 0, max_image_px: int = 0) -> dict:
+    cfg = MODES[mode]
+    publish_field = publish_field or cfg["publish_field"]
+    publish_values = tuple(v.strip().lower() for v in (publish_values or cfg["publish_values"]))
+    shop = mode == "shop"
     coll = site / collection.format(lang=lang)
-    rows = api.products()
-    res = {"marked": [], "written": [], "pruned": [], "images": 0}
-    if mark:
-        for p in rows:
-            if markable(p):
-                res["marked"].append(opt(p, "public_ref"))
-                out(f"[{'MARK ' if apply else 'DRY  '}] {opt(p, 'public_ref')} website_status=listed")
-                if apply:
-                    api.update(p["id"], {"array_options": {"options_website_status": "listed"}})
-                    p.setdefault("array_options", {})["options_website_status"] = "listed"
-    keep = set()
-    for p in rows:
-        if not wants_site(p):
-            continue
+    rows = api.products()                                                  # raises on any API problem: nothing is written
+    res = {"marked": [], "written": [], "pruned": [], "images": 0, "published": 0, "data_file": None}
+    # ---- plan phase: decide everything and run the guards before the first write ----
+    to_mark = [p for p in rows if mark and markable(p)]
+    res["marked"] = [opt(p, "public_ref") for p in to_mark]
+    selected = [p for p in rows if wants_site(p, publish_field, publish_values, shop) or p in to_mark]
+    seen: dict[str, dict] = {}
+    for p in selected:
         s = page_slug(p)
-        keep.add(f"{s}.md")
+        if s in seen:
+            raise GuardError(EXIT_COLLISION, f"two products share the page name {s}.md ({seen[s].get('ref')} and {p.get('ref')})")
+        seen[s] = p
+    if len(seen) < min_products:
+        raise GuardError(EXIT_GUARD, f"only {len(seen)} product(s) selected, --min-products is {min_products}: refusing to continue")
+    existing = sorted(coll.glob("*.md")) if coll.exists() else []
+    generated = [f for f in existing if MARK in f.read_text(encoding="utf-8", errors="ignore")[:400]]
+    for s in seen:
+        f = coll / f"{s}.md"
+        if f.exists() and f not in generated:
+            raise GuardError(EXIT_COLLISION, f"{f} exists and is not generated by this script: rename the product or the file, nothing was written")
+    to_prune = [f for f in generated if f"{f.stem}" not in seen] if prune else []
+    if to_prune and not force_prune:
+        if not seen:
+            raise GuardError(EXIT_GUARD, f"the run would remove all {len(generated)} generated pages and publish none: refusing (use --force-prune)")
+        if len(to_prune) >= 2 and len(to_prune) > max_prune_ratio * len(generated):
+            raise GuardError(EXIT_GUARD, f"the run would remove {len(to_prune)} of {len(generated)} generated pages "
+                                         f"(limit {int(max_prune_ratio * 100)} %): refusing (use --force-prune after checking Dolibarr)")
+    # ---- apply phase ----
+    for p in to_mark:
+        out(f"[{'MARK ' if apply else 'DRY  '}] {opt(p, 'public_ref')} website_status=listed")
+        if apply:
+            api.update(p["id"], {"array_options": {"options_website_status": "listed"}})
+            p.setdefault("array_options", {})["options_website_status"] = "listed"
+    catalogue: dict[str, dict] = {}
+    kw = dict(mode=mode, stock_policy=stock_policy, permalink=permalink)
+    for s, p in seen.items():
         imgs: list[str] = []
         if images:
+            sdir = site / "assets" / "products" / s
+            manifest_path = sdir / ".sync.json"
+            try:
+                manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
+            except ValueError:
+                manifest = {}
+            changed = False
             for d in sorted(api.documents(p["id"]), key=lambda d: d.get("name", "")):
                 n = d.get("name", "")
-                if not IMG_RE.search(n):
+                if not IMG_RE.search(n) or "/" in n or n.startswith("."):
                     continue
                 imgs.append(f"/assets/products/{s}/{n}")
-                dest = site / "assets" / "products" / s / n
-                if apply and not dest.exists():
+                stamp = f"{d.get('size', '')}:{d.get('date', '')}"
+                dest = sdir / n
+                if apply and (not dest.exists() or (n in manifest and manifest[n] != stamp)):
                     dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_bytes(api.download(p["ref"], n))
+                    dest.write_bytes(shrink(api.download(p["ref"], n), max_image_px))
+                    manifest[n] = stamp
                     res["images"] += 1
-        text = render(p, lang, imgs, layout, currency, include)
+                    changed = True
+            if apply and changed and shop:                              # resale keeps its historical layout: photos only, no manifest
+                atomic_write(manifest_path, json.dumps(manifest, sort_keys=True, indent=1) + "\n")
+        text = render(p, lang, imgs, layout, currency, include, **kw)
         path = coll / f"{s}.md"
-        if not path.exists() or path.read_text() != text:
-            out(f"[{'WRITE' if apply else 'DRY  '}] {path} ({opt(p, 'website_status')}, {opt(p, 'public_ref')})")
+        if not path.exists() or path.read_text(encoding="utf-8") != text:
+            out(f"[{'WRITE' if apply else 'DRY  '}] {path} ({opt(p, publish_field)}, {opt(p, 'public_ref') or p.get('ref')})")
             res["written"].append(str(path))
             if apply:
-                coll.mkdir(parents=True, exist_ok=True)
-                path.write_text(text)
-    if prune and coll.exists():
-        for f in sorted(coll.glob("*.md")):
-            if f.name not in keep and MARK in f.read_text()[:400]:
-                out(f"[{'PRUNE' if apply else 'DRY  '}] {f}")
-                res["pruned"].append(str(f))
-                if apply:
-                    f.unlink()
+                atomic_write(path, text)
+        fm = front_matter(p, lang, imgs, layout, currency, **kw)
+        catalogue[str(fm.get("sku") or fm.get("product_id") or s)] = (
+            {k: fm[k] for k in ("title", "currency", "status", "permalink", "image", "stock") if k in fm}
+            | {"price_cents": int(round(fm["price"] * 100)), "slug": s})
+    res["published"] = len(seen)
+    for f in to_prune:
+        out(f"[{'PRUNE' if apply else 'DRY  '}] {f}")
+        res["pruned"].append(str(f))
+        if apply:
+            f.unlink()
+            adir = site / "assets" / "products" / f.stem
+            if (adir / ".sync.json").exists():                          # only photo folders this script created
+                for x in adir.iterdir():
+                    x.unlink()
+                adir.rmdir()
+    if data_file and shop:
+        target = site / data_file
+        text = json.dumps({"products": dict(sorted(catalogue.items()))}, ensure_ascii=False, indent=1, sort_keys=True) + "\n"
+        if not target.exists() or target.read_text(encoding="utf-8") != text:
+            out(f"[{'WRITE' if apply else 'DRY  '}] {target}")
+            res["data_file"] = str(target)
+            if apply:
+                atomic_write(target, text)
     return res
+
+
+def summary_markdown(r: dict, mode: str, applied: bool) -> str:
+    lines = [f"## Dolibarr sync ({mode}, {'APPLY' if applied else 'DRY RUN'})", "",
+             "| | |", "|---|---|", f"| Products published | {r['published']} |", f"| Pages written or changed | {len(r['written'])} |",
+             f"| Pages removed | {len(r['pruned'])} |", f"| Photos downloaded | {r['images']} |", f"| Marked in Dolibarr | {len(r['marked'])} |", ""]
+    for title, key in (("Written", "written"), ("Removed", "pruned")):
+        if r[key]:
+            lines += [f"**{title}**", ""] + [f"- `{x}`" for x in r[key][:50]] + [""]
+    return "\n".join(lines)
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--site-dir", required=True, help="checkout of the Jekyll site")
+    ap.add_argument("--mode", choices=sorted(MODES), default="resale", help="resale (marketplace links) or shop (price, stock, checkout SKU)")
     ap.add_argument("--lang", default="fr")
-    ap.add_argument("--collection", default="_products/{lang}", help="folder under the site, {lang} is replaced")
-    ap.add_argument("--layout", default="resale-product")
-    ap.add_argument("--include", default="common/ecommerce/resale-product.html", help="shared include rendered at the end of each page")
+    ap.add_argument("--collection", help="folder under the site, {lang} is replaced (default depends on --mode)")
+    ap.add_argument("--layout", help="site layout (default depends on --mode)")
+    ap.add_argument("--include", help="shared include rendered at the end of each page; '' for none (default depends on --mode)")
     ap.add_argument("--currency", default="EUR")
-    ap.add_argument("--mark", action="store_true", help="set website_status=listed on live items that have an ad")
+    ap.add_argument("--publish-field", help="Dolibarr extrafield that selects products (default depends on --mode)")
+    ap.add_argument("--publish-values", help="comma separated values of that field that mean 'publish' (default depends on --mode)")
+    ap.add_argument("--stock-policy", choices=("ignore", "track"), default="ignore", help="shop: track = out_of_stock when Dolibarr stock <= 0 (goods only)")
+    ap.add_argument("--permalink", default="/{lang}/products/{slug}/")
+    ap.add_argument("--data-file", help="shop: JSON read by the checkout function, relative to --site-dir, e.g. _data/dolibarr_products.json")
+    ap.add_argument("--summary-file", help="write a markdown summary (use $GITHUB_STEP_SUMMARY)")
+    ap.add_argument("--mark", action="store_true", help="resale: set website_status=listed on live items that have an ad")
     ap.add_argument("--images", action="store_true", help="copy the Dolibarr product photos into assets/products/<slug>/")
-    ap.add_argument("--prune", action="store_true")
+    ap.add_argument("--max-image-px", type=int, default=0, help="shrink photos to this size on the long side (needs Pillow; 0 = keep)")
+    ap.add_argument("--prune", action="store_true", help="remove generated pages that are no longer published")
+    ap.add_argument("--max-prune-ratio", type=float, default=0.3, help="refuse to remove more than this share of generated pages")
+    ap.add_argument("--force-prune", action="store_true", help="skip the prune guard (after checking Dolibarr by hand)")
+    ap.add_argument("--min-products", type=int, default=0, help="refuse to continue if fewer products are selected")
     ap.add_argument("--apply", action="store_true", help="write (default is a dry run)")
     ap.add_argument("--list", action="store_true", help="accepted for readability; the default is already a dry run")
     a = ap.parse_args(argv)
+    cfg = MODES[a.mode]
     key = os.environ.get("DOLIBARR_API_KEY") or os.environ.get("DOLIBARR_APIKEY")
     if not key or not os.environ.get("DOLIBARR_URL"):
         print("set DOLIBARR_URL and DOLIBARR_API_KEY", file=sys.stderr)
         return 2
-    r = sync(Dolibarr(os.environ["DOLIBARR_URL"], key), Path(a.site_dir), a.lang, a.apply, a.images, a.prune, a.mark, a.collection, a.layout,
-             a.currency, a.include)
+    try:
+        r = sync(Dolibarr(os.environ["DOLIBARR_URL"], key), Path(a.site_dir), a.lang, a.apply, a.images, a.prune, a.mark,
+                 a.collection or cfg["collection"], a.layout or cfg["layout"], a.currency, cfg["include"] if a.include is None else a.include,
+                 mode=a.mode, publish_field=a.publish_field, publish_values=a.publish_values.split(",") if a.publish_values else None,
+                 stock_policy=a.stock_policy, permalink=a.permalink, data_file=a.data_file, max_prune_ratio=a.max_prune_ratio,
+                 force_prune=a.force_prune, min_products=a.min_products, max_image_px=a.max_image_px)
+    except GuardError as e:
+        print(f"STOPPED: {e}", file=sys.stderr)
+        return e.code
+    except (urllib.error.URLError, TimeoutError, ValueError) as e:                # never prints the key (it travels in a header)
+        print(f"STOPPED: Dolibarr API problem ({type(e).__name__}: {e}); nothing was written or removed", file=sys.stderr)
+        return EXIT_API
     print(f"# marked {len(r['marked'])}, pages {len(r['written'])}, images {r['images']}, pruned {len(r['pruned'])}, mode={'APPLY' if a.apply else 'DRY RUN'}")
+    if a.summary_file:
+        with open(a.summary_file, "a", encoding="utf-8") as f:
+            f.write(summary_markdown(r, a.mode, a.apply) + "\n")
     return 0
 
 
