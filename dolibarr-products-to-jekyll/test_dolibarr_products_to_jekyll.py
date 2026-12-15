@@ -293,7 +293,7 @@ def test_hostile_photo_name_is_skipped(tmp_path):
 
 def test_shop_skips_products_without_a_price(tmp_path):
     r = shop(tmp_path, [shop_prod(1, "Gratuit", price="0", price_ttc="0"), shop_prod(2, "Robe")])
-    assert r["published"] == 1 and r["skipped"] == ["MBF-001: no price"]
+    assert r["published"] == 1 and r["skipped"] == ["MBF-001: no usable price"]
     assert "MBF-001" not in json.loads((tmp_path / "_data/dolibarr_products.json").read_text())["products"]
 
 
@@ -317,21 +317,31 @@ def test_control_characters_are_stripped_from_front_matter(tmp_path):
     assert "\x7f" not in t and "\u2028" not in t and "\x85" not in t
 
 
-def test_a_failing_documents_call_stops_instead_of_dropping_photos(tmp_path):
+def test_a_failing_documents_call_stops_before_any_write(tmp_path):
     class Boom(Fake):
         def documents(self, pid): raise m.urllib.error.HTTPError("u", 500, "err", {}, None)
-    with pytest.raises(m.ApplyError):
+    with pytest.raises(m.urllib.error.HTTPError):
         m.sync(Boom([shop_prod(1, "Robe")]), tmp_path, "fr", True, True, False, False, "_products/dolibarr/{lang}", "shop-product", "EUR", "",
-               mode="shop", out=lambda s: None)
+               mode="shop", out=lambda s: None, data_file="_data/d.json")
+    assert list(tmp_path.rglob("*")) == []
 
 
 def test_a_failure_while_writing_is_reported_as_partial_exit_6(tmp_path, monkeypatch):
     class Boom(Fake):
-        def documents(self, pid): raise m.urllib.error.HTTPError("u", 500, "err", {}, None)
+        def documents(self, pid): return [{"name": "a.jpg", "size": "1", "date": "d"}]
+        def download(self, ref, name): raise m.urllib.error.HTTPError("u", 500, "err", {}, None)
     monkeypatch.setattr(m, "Dolibarr", lambda url, key: Boom([shop_prod(1, "Robe")]))
     monkeypatch.setenv("DOLIBARR_URL", "https://x.example")
     monkeypatch.setenv("DOLIBARR_API_KEY", "k")
     assert m.main(["--site-dir", str(tmp_path), "--mode", "shop", "--images", "--apply"]) == m.EXIT_APPLY
+
+
+def test_truncated_response_is_exit_5_not_a_traceback(tmp_path, monkeypatch):
+    def boom(self): raise m.http.client.IncompleteRead(b"x")
+    monkeypatch.setattr(m.Dolibarr, "products", boom)
+    monkeypatch.setenv("DOLIBARR_URL", "https://x.example")
+    monkeypatch.setenv("DOLIBARR_API_KEY", "k")
+    assert m.main(["--site-dir", str(tmp_path), "--mode", "shop"]) == m.EXIT_API
 
 
 def test_marker_must_be_the_second_line(tmp_path):
@@ -375,3 +385,76 @@ def test_photo_seen_before_the_manifest_is_remembered(tmp_path):
     Docs.stamp = "b"
     m.sync(api, tmp_path, "fr", **args)
     assert Docs.calls == 1
+
+
+def test_website_category_is_ignored_in_resale_mode(tmp_path):
+    rows = ROWS()
+    rows[0]["array_options"]["options_website_category"] = "robes"
+    run(tmp_path, rows=rows)
+    assert 'category: "occasion"' in (tmp_path / "_products/fr/r44-adaptateur-mini-displayport-blanc.md").read_text()
+    shop(tmp_path / "s", [shop_prod(1, "Robe", array_options={"options_website_status": "listed", "options_website_category": "robes"})])
+    assert 'category: "robes"' in next((tmp_path / "s/_products/dolibarr/fr").glob("*.md")).read_text()
+
+
+def test_every_char_yaml_refuses_is_stripped(tmp_path):
+    yaml = pytest.importorskip("yaml")
+    nasty = "Sac\x90 \x85 \ufffe \uffff \ud800 \x7f \u2028 fin"
+    shop(tmp_path, [shop_prod(1, nasty)])
+    t = next((tmp_path / "_products/dolibarr/fr").glob("*.md")).read_text()
+    assert yaml.safe_load(t.split("---\n")[1])["title"].startswith("Sac")
+
+
+def test_entity_encoded_markup_is_inert_in_shop_pages(tmp_path):
+    shop(tmp_path, [shop_prod(1, "Robe", description="&lt;script&gt;alert(1)&lt;/script&gt; <b>ok</b>")])
+    t = next((tmp_path / "_products/dolibarr/fr").glob("*.md")).read_text()
+    assert "<script>" not in t and "&lt;script&gt;" in t
+
+
+def test_absurd_price_is_skipped(tmp_path):
+    r = shop(tmp_path, [shop_prod(1, "Robe", price_ttc="1e307"), shop_prod(2, "Jupe")])
+    assert r["published"] == 1 and len(r["skipped"]) == 1
+
+
+def test_thin_dolibarr_answer_cannot_empty_the_pages(tmp_path):
+    rows = [shop_prod(i, f"Robe {i}") for i in range(1, 6)]
+    shop(tmp_path, rows, prune=False)
+    thin = [shop_prod(i, f"Robe {i}", description="") for i in range(1, 6)]
+    with pytest.raises(m.GuardError):
+        shop(tmp_path, thin, prune=False)
+    assert "Belle" in next((tmp_path / "_products/dolibarr/fr").glob("*.md")).read_text()
+
+
+def test_missing_photos_answer_cannot_strip_every_page(tmp_path):
+    class Docs(Fake):
+        have = True
+        def documents(self, pid): return [{"name": "a.jpg", "size": "1", "date": "d"}] if Docs.have else []
+    rows = [shop_prod(i, f"Robe {i}") for i in range(1, 5)]
+    args = dict(apply=True, images=True, prune=False, mark=False, collection="_products/dolibarr/{lang}", layout="shop-product", currency="EUR",
+                include="", out=lambda s: None, mode="shop")
+    m.sync(Docs(rows), tmp_path, "fr", **args)
+    Docs.have = False
+    with pytest.raises(m.GuardError):
+        m.sync(Docs(rows), tmp_path, "fr", **args)
+
+
+def test_prune_deletes_only_files_listed_in_the_manifest(tmp_path):
+    coll = tmp_path / "_products/dolibarr/fr"
+    coll.mkdir(parents=True)
+    (coll / "old-0.md").write_text(f"---\n{m.MARK}\n---\n")
+    d = tmp_path / "assets/products/old-0"
+    d.mkdir(parents=True)
+    (d / ".sync.json").write_text(json.dumps({"a.jpg": "1:d"}))
+    (d / "a.jpg").write_text("x")
+    (d / "handmade.txt").write_text("keep me")
+    shop(tmp_path, [shop_prod(1, "Robe"), shop_prod(2, "Jupe")], max_prune_ratio=1)
+    assert (d / "handmade.txt").exists() and not (d / "a.jpg").exists() and not (d / ".sync.json").exists()
+
+
+def test_summary_lists_skipped_products():
+    r = {"published": 1, "written": [], "pruned": [], "images": 0, "marked": [], "skipped": ["MBF-001: no usable price"]}
+    assert "MBF-001: no usable price" in m.summary_markdown(r, "shop", False)
+
+
+def test_no_tmp_file_is_left_visible(tmp_path):
+    shop(tmp_path, [shop_prod(1, "Robe")])
+    assert [p for p in tmp_path.rglob("*") if p.name.endswith(".tmp")] == []
