@@ -108,7 +108,11 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          # the payload of a schedule event has no repository: ask the API
+          [ -n "$DEFAULT_BRANCH" ] || DEFAULT_BRANCH=$(gh api "repos/$GH_REPO" --jq .default_branch)
           if [ "$REF_TYPE" != branch ] || [ "$REF_NAME" != "$DEFAULT_BRANCH" ]; then
             echo "::error::Writing mode is only allowed on the default branch ($DEFAULT_BRANCH), not on $REF_TYPE $REF_NAME. Run it as a dry run instead."
             exit 1
@@ -172,9 +176,11 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           # stage only paths that exist or are tracked (a missing path would make git add fail)
+          set -f
           for p in $COMMIT_PATHS; do
             if [ -e "$p" ] || git ls-files --error-unmatch -- "$p" >/dev/null 2>&1; then git add -A -- "$p"; fi
           done
+          set +f
           if git diff --cached --quiet; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "No product change: nothing to commit." >> "$GITHUB_STEP_SUMMARY"
@@ -187,7 +193,7 @@ jobs:
           for i in 1 2 3; do
             git pull --rebase -q origin "${GITHUB_REF_NAME}" && git push -q origin "HEAD:${GITHUB_REF_NAME}" && ok=1 && break
             git rebase --abort >/dev/null 2>&1 || true
-            sleep $((i * 10))
+            [ "$i" = 3 ] || sleep $((i * 10))
           done
           [ "${ok:-0}" = 1 ] || { echo "::error::push failed after 3 attempts"; exit 1; }
           echo "changed=true" >> "$GITHUB_OUTPUT"
@@ -196,6 +202,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           DEPLOY: ${{ inputs.deploy_workflow }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh workflow run "$DEPLOY" --ref "$GITHUB_REF_NAME"
           echo "Deploy workflow \`$DEPLOY\` started." >> "$GITHUB_STEP_SUMMARY"
