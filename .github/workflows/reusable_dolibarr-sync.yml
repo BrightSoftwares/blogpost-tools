@@ -137,7 +137,7 @@ jobs:
         if: ${{ steps.syspy.outputs.ok != 'true' }}
         with:
           python-version: '3.11'
-      - name: Python environment (Pillow is optional: photos are kept at full size without it)
+      - name: Python environment (Pillow optional, photos stay full size without it)
         run: |
           python3 -m venv "$RUNNER_TEMP/dolvenv"
           "$RUNNER_TEMP/dolvenv/bin/python" -m pip install --quiet pillow || echo "::warning::Pillow not installed: photos will not be shrunk"
