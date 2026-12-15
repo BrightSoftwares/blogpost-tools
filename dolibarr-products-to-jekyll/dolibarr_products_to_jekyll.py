@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import base64
 import html
+import http.client
 import io
 import json
 import math
@@ -54,8 +55,9 @@ MODES = {
     "shop": {"publish_field": "website_status", "publish_values": ("listed",), "collection": "_products/dolibarr/{lang}",
              "layout": "shop-product", "include": "", "category": "boutique"},
 }
+MAX_PRICE = 1_000_000
 EXIT_GUARD, EXIT_COLLISION, EXIT_API, EXIT_APPLY = 3, 4, 5, 6
-CTRL_RE = re.compile('[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x85\u2028\u2029]')
+CTRL_RE = re.compile('[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff\ufffe\uffff]')   # what YAML refuses, plus line separators
 
 
 class GuardError(Exception):
@@ -192,10 +194,12 @@ def front_matter(p: dict, lang: str, images: list[str], layout: str, currency: s
     fm = {"layout": layout, "lang": lang, "title": re.sub(r"\s*[-·]\s*R\d+\s*$", "", p.get("label") or s, flags=re.I),
           "description": to_text(p.get("description"))[:160].replace("\n", " "), "price": round(to_float(price), 2), "currency": currency,
           "product_id": opt(p, "public_ref") or p.get("ref"), "slug": s, "permalink": permalink.format(lang=lang, slug=s),
-          "category": opt(p, "website_category") or MODES[mode]["category"],
+          "category": (opt(p, "website_category") if mode == "shop" else None) or MODES[mode]["category"],
           "condition": CONDITION_LABEL[lang].get(opt(p, "item_condition") or ""),
           "dolibarr_id": int(p["id"])}
     shop = mode == "shop"
+    if shop:                                                        # shop pages sit next to a checkout: entity-decoded markup must never become live HTML
+        fm["description"] = html.escape(fm["description"], quote=False)
     if not shop:                                                    # key order of the original script: condition, status, dolibarr_id, image(s), buy_links
         fm = {**{k: v for k, v in fm.items() if k != "dolibarr_id"}, "status": STATUS.get(opt(p, "website_status"), "available"),
               "dolibarr_id": fm["dolibarr_id"]}
@@ -217,7 +221,10 @@ def render(p: dict, lang: str, images: list[str], layout: str, currency: str, in
     fm = front_matter(p, lang, images, layout, currency, **kw)
     lines = ["---", MARK] + [f"{k}: {json.dumps(v, ensure_ascii=False)}" for k, v in fm.items()] + ["---"]
     tail = f"\n\n{{% include {include} %}}\n" if include else "\n"
-    return "\n".join(lines) + f"\n\n{liquid_safe(to_text(p.get('description')))}" + tail
+    body = to_text(p.get("description"))
+    if kw.get("mode") == "shop":
+        body = html.escape(body, quote=False)
+    return "\n".join(lines) + f"\n\n{liquid_safe(body)}" + tail
 
 
 def shrink(data: bytes, max_px: int) -> bytes:
@@ -250,7 +257,7 @@ def shrink(data: bytes, max_px: int) -> bytes:
 
 def atomic_write(path: Path, text: str | bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = path.with_name("." + path.name + ".tmp")                          # dot-prefixed: Jekyll never publishes a leftover
     if isinstance(text, bytes):
         tmp.write_bytes(text)
     else:
@@ -277,11 +284,11 @@ def sync(api, site: Path, lang: str, apply: bool, images: bool, prune: bool, mar
     if shop:                                                               # a product without a price must never be sold for 0
         priced = []
         for p in selected:
-            if to_float(opt(p, "website_price") or p.get("price_ttc") or p.get("price")) > 0:
+            if 0 < to_float(opt(p, "website_price") or p.get("price_ttc") or p.get("price")) <= MAX_PRICE:
                 priced.append(p)
             else:
-                res["skipped"].append(f"{p.get('ref')}: no price")
-                out(f"[SKIP ] {p.get('ref')} has no price in Dolibarr, not published")
+                res["skipped"].append(f"{p.get('ref')}: no usable price")
+                out(f"[SKIP ] {p.get('ref')} has no usable price in Dolibarr, not published")
         selected = priced
     seen: dict[str, dict] = {}
     for p in selected:
@@ -305,18 +312,31 @@ def sync(api, site: Path, lang: str, apply: bool, images: bool, prune: bool, mar
         if len(to_prune) >= 2 and len(to_prune) > max_prune_ratio * len(generated):
             raise GuardError(EXIT_GUARD, f"the run would remove {len(to_prune)} of {len(generated)} generated pages "
                                          f"(limit {int(max_prune_ratio * 100)} %): refusing (use --force-prune after checking Dolibarr)")
+    docs = {s_: api.documents(p["id"]) for s_, p in seen.items()} if images else {}      # read in the plan phase: an API error here writes nothing
+    thin = 0                                                               # existing pages that a thin Dolibarr answer would empty (body or photos)
+    for s_, p in seen.items():
+        f = coll / f"{s_}.md"
+        if f in generated:
+            old = f.read_text(encoding="utf-8", errors="ignore")
+            had_body = bool(old.split("---\n", 2)[-1].replace("{% include", "").strip()) if old.count("---\n") >= 2 else False
+            lost_body = had_body and not to_text(p.get("description"))
+            lost_img = images and "\nimage:" in old and not any(IMG_RE.search(d.get("name", "")) for d in docs[s_])
+            thin += bool(lost_body or lost_img)
+    n_existing = len([1 for s_ in seen if coll / f"{s_}.md" in generated])
+    if not force_prune and thin >= 2 and thin > max_prune_ratio * n_existing:
+        raise GuardError(EXIT_GUARD, f"{thin} of {n_existing} existing pages would lose their text or photos (thin Dolibarr answer?): refusing (use --force-prune)")
     if data_file and shop and not force_prune:                             # the checkout data must not collapse because Dolibarr answered thinly
         old = site / data_file
         try:
             before = len(json.loads(old.read_text(encoding="utf-8")).get("products", {})) if old.exists() else 0
-        except ValueError:
+        except (ValueError, AttributeError):
             before = 0
         if before and (not seen or (before - len(seen) >= 2 and before - len(seen) > max_prune_ratio * before)):
             raise GuardError(EXIT_GUARD, f"the checkout data file would shrink from {before} to {len(seen)} products: refusing (use --force-prune)")
     # ---- apply phase (anything failing from here on leaves a partial but idempotent state: re-run to finish) ----
     try:
         _apply(api, site, lang, apply, images, collection, layout, currency, include, out, mode, shop, publish_field, stock_policy, permalink,
-               data_file, max_image_px, to_mark, seen, coll, to_prune, res)
+               data_file, max_image_px, to_mark, seen, coll, to_prune, res, docs)
     except (GuardError, ApplyError):
         raise
     except Exception as e:
@@ -325,7 +345,7 @@ def sync(api, site: Path, lang: str, apply: bool, images: bool, prune: bool, mar
 
 
 def _apply(api, site, lang, apply, images, collection, layout, currency, include, out, mode, shop, publish_field, stock_policy, permalink,
-           data_file, max_image_px, to_mark, seen, coll, to_prune, res):
+           data_file, max_image_px, to_mark, seen, coll, to_prune, res, docs):
     for p in to_mark:
         out(f"[{'MARK ' if apply else 'DRY  '}] {opt(p, 'public_ref')} website_status=listed")
         if apply:
@@ -344,7 +364,7 @@ def _apply(api, site, lang, apply, images, collection, layout, currency, include
             except ValueError:
                 manifest = {}
             changed = False
-            for d in sorted(api.documents(p["id"]), key=lambda d: d.get("name", "")):
+            for d in sorted(docs.get(s, []), key=lambda d: d.get("name", "")):
                 n = d.get("name", "")
                 if not IMG_RE.search(n) or Path(n).name != n or n.startswith("."):
                     continue
@@ -379,8 +399,13 @@ def _apply(api, site, lang, apply, images, collection, layout, currency, include
             f.unlink()
             adir = site / "assets" / "products" / f.stem
             if adir.is_dir() and not adir.is_symlink() and (adir / ".sync.json").is_file():   # only photo folders this script created
-                for x in adir.iterdir():
-                    if x.is_file() and not x.is_symlink():
+                try:
+                    names = list(json.loads((adir / ".sync.json").read_text()))
+                except (ValueError, TypeError):
+                    names = []
+                for n in names + [".sync.json"]:
+                    x = adir / n
+                    if Path(n).name == n and x.is_file() and not x.is_symlink():
                         x.unlink()
                 try:
                     adir.rmdir()
@@ -400,8 +425,8 @@ def summary_markdown(r: dict, mode: str, applied: bool) -> str:
     lines = [f"## Dolibarr sync ({mode}, {'APPLY' if applied else 'DRY RUN'})", "",
              "| | |", "|---|---|", f"| Products published | {r['published']} |", f"| Pages written or changed | {len(r['written'])} |",
              f"| Pages removed | {len(r['pruned'])} |", f"| Photos downloaded | {r['images']} |", f"| Marked in Dolibarr | {len(r['marked'])} |", ""]
-    for title, key in (("Written", "written"), ("Removed", "pruned")):
-        if r[key]:
+    for title, key in (("Written", "written"), ("Removed", "pruned"), ("Skipped (fix in Dolibarr)", "skipped")):
+        if r.get(key):
             lines += [f"**{title}**", ""] + [f"- `{x}`" for x in r[key][:50]] + [""]
     return "\n".join(lines)
 
@@ -450,7 +475,7 @@ def main(argv=None) -> int:
     except ApplyError as e:
         print(f"STOPPED while writing: {e}. Some files or Dolibarr marks may already be changed; the run is idempotent, fix the cause and re-run", file=sys.stderr)
         return EXIT_APPLY
-    except (urllib.error.URLError, TimeoutError, ValueError) as e:                # plan phase only: nothing written yet. Never prints the key (header)
+    except (OSError, http.client.HTTPException, ValueError, AttributeError) as e:                # plan phase only: nothing written yet. Never prints the key (header)
         print(f"STOPPED: Dolibarr API problem ({type(e).__name__}: {e}); nothing was written or removed", file=sys.stderr)
         return EXIT_API
     print(f"# marked {len(r['marked'])}, pages {len(r['written'])}, images {r['images']}, pruned {len(r['pruned'])}, mode={'APPLY' if a.apply else 'DRY RUN'}")

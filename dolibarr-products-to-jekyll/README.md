@@ -34,3 +34,9 @@ python3 dolibarr_products_to_jekyll.py --site-dir ../my-site --mode shop --lang 
 - `--stock-policy track` marks goods with Dolibarr stock <= 0 as `out_of_stock` (default `ignore`: most small shops do not keep Dolibarr stock).
 - Adapted from `infra-automation/services/resale-photos/tools/resale/website_sync.py`. Never put the site address in a marketplace ad.
 - Tests: `python3 -m pytest dolibarr-products-to-jekyll`.
+
+## Notes
+- Needs Python 3.9 or newer (Pillow only for `--max-image-px`).
+- Optional Dolibarr extrafield `website_category` sets the page category in `shop` mode (default `boutique`); resale mode ignores it (default `occasion`).
+- Shop pages: markup that Dolibarr text carries (even entity-encoded) is escaped, never live HTML. Characters YAML refuses (C0/C1 controls, line separators, lone surrogates) are removed from every text field.
+- A Dolibarr glitch that answers thinly (missing descriptions or photos, fewer products) is stopped by the guards when it touches 2+ pages and more than 30 % of them. A smaller loss goes through, and several consecutive small runs could add up: keep the daily run's summary visible and the git history (every run is one revertable commit).
