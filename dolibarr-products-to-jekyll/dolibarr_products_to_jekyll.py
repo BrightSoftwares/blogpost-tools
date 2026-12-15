@@ -278,7 +278,7 @@ def sync(api, site: Path, lang: str, apply: bool, images: bool, prune: bool, mar
     rows = api.products()                                                  # raises on any API problem: nothing is written
     res = {"marked": [], "written": [], "pruned": [], "images": 0, "published": 0, "data_file": None}
     # ---- plan phase: decide everything and run the guards before the first write ----
-    to_mark = [p for p in rows if mark and markable(p)]
+    to_mark = [p for p in rows if mark and markable(p) and str(p.get("id", "")).isdigit()]
     res["marked"] = [opt(p, "public_ref") for p in to_mark]
     res["skipped"] = []
     selected = [p for p in rows if wants_site(p, publish_field, publish_values, shop) or p in to_mark]
@@ -301,8 +301,8 @@ def sync(api, site: Path, lang: str, apply: bool, images: bool, prune: bool, mar
             raise GuardError(EXIT_COLLISION, f"two products share the page name {s}.md ({seen[s].get('ref')} and {p.get('ref')})")
         seen[s] = p
     keys: dict[str, str] = {}
-    for s_, p in seen.items():
-        k = str(p.get("ref") if shop else (opt(p, "public_ref") or p.get("ref")))
+    for s_, p in (seen.items() if shop else []):                         # the SKU is only used by the shop data file
+        k = str(p.get("ref"))
         if k in keys:
             raise GuardError(EXIT_COLLISION, f"two products share the SKU {k} ({keys[k]} and {s_}): fix it in Dolibarr, nothing was written")
         keys[k] = s_
@@ -384,7 +384,7 @@ def _apply(api, site, lang, apply, images, collection, layout, currency, include
                 if apply and (not dest.exists() or (n in manifest and manifest[n] != stamp)):
                     try:
                         atomic_write(dest, shrink(api.download(p["ref"], n), max_image_px))
-                    except (OSError, http.client.HTTPException, ValueError) as e:      # one bad photo must not block every other price and page
+                    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as e:      # one bad photo must not block every other price and page
                         res["skipped"].append(f"{p.get('ref')}: photo {n} not downloaded ({type(e).__name__})")
                         out(f"[SKIP ] photo {n} of {p.get('ref')}: {type(e).__name__}")
                         if not dest.exists():
@@ -398,7 +398,7 @@ def _apply(api, site, lang, apply, images, collection, layout, currency, include
                     changed = True
             if apply and shop:                                              # a photo removed in Dolibarr leaves the site too (manifest entries only)
                 current = {d.get("name", "") for d in docs.get(s, [])}
-                for n in [n for n in manifest if n not in current]:
+                for n in ([] if not current else [n for n in manifest if n not in current]):   # an empty answer is a glitch, not 'all photos removed'
                     if Path(n).name == n and (sdir / n).is_file() and not (sdir / n).is_symlink():
                         (sdir / n).unlink()
                     del manifest[n]
