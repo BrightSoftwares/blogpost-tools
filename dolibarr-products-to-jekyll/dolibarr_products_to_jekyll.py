@@ -29,6 +29,7 @@ import base64
 import html
 import io
 import json
+import math
 import os
 import re
 import sys
@@ -53,7 +54,8 @@ MODES = {
     "shop": {"publish_field": "website_status", "publish_values": ("listed",), "collection": "_products/dolibarr/{lang}",
              "layout": "shop-product", "include": "", "category": "boutique"},
 }
-EXIT_GUARD, EXIT_COLLISION, EXIT_API = 3, 4, 5
+EXIT_GUARD, EXIT_COLLISION, EXIT_API, EXIT_APPLY = 3, 4, 5, 6
+CTRL_RE = re.compile('[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x85\u2028\u2029]')
 
 
 class GuardError(Exception):
@@ -62,6 +64,10 @@ class GuardError(Exception):
     def __init__(self, code: int, message: str):
         super().__init__(message)
         self.code = code
+
+
+class ApplyError(Exception):
+    """Something failed after the run started writing: the run is idempotent, re-running it finishes the job."""
 
 
 class Dolibarr:
@@ -93,8 +99,10 @@ class Dolibarr:
     def documents(self, product_id) -> list[dict]:
         try:
             return self._req("GET", f"/documents?modulepart=product&id={product_id}") or []
-        except Exception:
-            return []
+        except urllib.error.HTTPError as e:
+            if e.code == 404:                                              # Dolibarr answers 404 when a product has no document
+                return []
+            raise
 
     def download(self, ref: str, name: str) -> bytes:
         f = self._req("GET", "/documents/download?modulepart=product&original_file=" + urllib.request.quote(f"{ref}/{name}"))
@@ -117,21 +125,34 @@ def slugify(text: str) -> str:
 def to_text(raw: str) -> str:
     t = re.sub(r"(?i)<\s*br\s*/?>|</p>|</li>|</div>", "\n", raw or "")
     t = html.unescape(re.sub(r"<[^>]+>", "", t))
-    t = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f  ]", "", t)
+    t = CTRL_RE.sub("", t)
     return re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]+\n", "\n", t)).strip()
 
 
 def liquid_safe(text: str) -> str:
-    """A product description is data, never a template: wrap it in {% raw %} when it holds Liquid syntax."""
+    """A product description is data, never a template: when it holds Liquid syntax every `{` becomes an HTML entity (renders the same, cannot run)."""
     if "{%" in text or "{{" in text or "{#" in text:
-        return "{% raw %}" + re.sub(r"\{%-?\s*endraw\s*-?%\}", "", text) + "{% endraw %}"
+        return text.replace("{", "&#123;")
     return text
 
 
+def is_generated(text: str) -> bool:
+    """The marker must be the second line of the file (inside the front matter), not a quote somewhere in a hand-made page."""
+    lines = text.split("\n", 2)
+    return len(lines) > 1 and lines[0].strip() == "---" and lines[1].strip() == MARK
+
+
+def inside(base: Path, path: Path) -> Path:
+    """Refuse any path that would land outside `base` (a hostile ref or photo name must never write elsewhere)."""
+    if not path.resolve().is_relative_to(base.resolve()):
+        raise GuardError(EXIT_GUARD, f"refusing to touch {path}: outside {base}")
+    return path
+
+
 def page_slug(p: dict) -> str:
-    ref = str(opt(p, "public_ref") or p.get("ref") or p.get("id")).lower()
+    ref = slugify(str(opt(p, "public_ref") or p.get("ref") or p.get("id")))
     title = re.sub(r"\s*[-·]\s*R\d+\s*$", "", p.get("label") or "", flags=re.I)   # titles end with the ref: do not repeat it
-    return f"{ref}-{slugify(title)}".strip("-")
+    return f"{ref}-{slugify(title)}".strip("-") or f"p{int(to_float(p.get('id')))}"
 
 
 def wants_site(p: dict, field: str = "website_status", values=SITE_STATUSES, shop: bool = False) -> bool:
@@ -158,9 +179,10 @@ def buy_links(p: dict, lang: str) -> list[dict]:
 
 def to_float(v, default=0.0) -> float:
     try:
-        return float(v)
+        f = float(v)
     except (TypeError, ValueError):
         return default
+    return f if math.isfinite(f) else default
 
 
 def front_matter(p: dict, lang: str, images: list[str], layout: str, currency: str, mode: str = "resale", stock_policy: str = "ignore",
@@ -173,21 +195,22 @@ def front_matter(p: dict, lang: str, images: list[str], layout: str, currency: s
           "category": opt(p, "website_category") or MODES[mode]["category"],
           "condition": CONDITION_LABEL[lang].get(opt(p, "item_condition") or ""),
           "dolibarr_id": int(p["id"])}
-    if mode == "shop":
+    shop = mode == "shop"
+    if not shop:                                                    # key order of the original script: condition, status, dolibarr_id, image(s), buy_links
+        fm = {**{k: v for k, v in fm.items() if k != "dolibarr_id"}, "status": STATUS.get(opt(p, "website_status"), "available"),
+              "dolibarr_id": fm["dolibarr_id"]}
+    else:
         goods = str(p.get("type", "0")) == "0"
         stock = int(to_float(p.get("stock_reel")))
         fm["sku"] = p.get("ref")
         fm["status"] = "out_of_stock" if (stock_policy == "track" and goods and stock <= 0) else "available"
         if stock_policy == "track" and goods:
             fm["stock"] = max(stock, 0)
-    else:
-        fm["status"] = STATUS.get(opt(p, "website_status"), "available")
-        links = buy_links(p, lang)
-        if links:
-            fm["buy_links"] = links
     if images:
         fm["image"], fm["images"] = images[0], images
-    return {k: v for k, v in fm.items() if v not in (None, "")}
+    if not shop and buy_links(p, lang):
+        fm["buy_links"] = buy_links(p, lang)
+    return {k: (CTRL_RE.sub("", v) if isinstance(v, str) else v) for k, v in fm.items() if v not in (None, "")}
 
 
 def render(p: dict, lang: str, images: list[str], layout: str, currency: str, include: str, **kw) -> str:
@@ -208,12 +231,16 @@ def shrink(data: bytes, max_px: int) -> bytes:
     try:
         im = Image.open(io.BytesIO(data))
         fmt = (im.format or "JPEG").upper()
+        if fmt not in ("JPEG", "PNG", "WEBP"):
+            return data
         if max(im.size) <= max_px and len(data) < 300_000:
             return data
         im.thumbnail((max_px, max_px))
         buf = io.BytesIO()
         if fmt == "PNG":
             im.save(buf, "PNG", optimize=True)
+        elif fmt == "WEBP":
+            im.save(buf, "WEBP", quality=82)
         else:
             im.convert("RGB").save(buf, "JPEG", quality=82, optimize=True)
         return buf.getvalue() if len(buf.getvalue()) < len(data) else data
@@ -221,10 +248,13 @@ def shrink(data: bytes, max_px: int) -> bytes:
         return data
 
 
-def atomic_write(path: Path, text: str) -> None:
+def atomic_write(path: Path, text: str | bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
+    if isinstance(text, bytes):
+        tmp.write_bytes(text)
+    else:
+        tmp.write_text(text, encoding="utf-8")
     tmp.replace(path)
 
 
@@ -243,6 +273,16 @@ def sync(api, site: Path, lang: str, apply: bool, images: bool, prune: bool, mar
     to_mark = [p for p in rows if mark and markable(p)]
     res["marked"] = [opt(p, "public_ref") for p in to_mark]
     selected = [p for p in rows if wants_site(p, publish_field, publish_values, shop) or p in to_mark]
+    res["skipped"] = []
+    if shop:                                                               # a product without a price must never be sold for 0
+        priced = []
+        for p in selected:
+            if to_float(opt(p, "website_price") or p.get("price_ttc") or p.get("price")) > 0:
+                priced.append(p)
+            else:
+                res["skipped"].append(f"{p.get('ref')}: no price")
+                out(f"[SKIP ] {p.get('ref')} has no price in Dolibarr, not published")
+        selected = priced
     seen: dict[str, dict] = {}
     for p in selected:
         s = page_slug(p)
@@ -252,9 +292,10 @@ def sync(api, site: Path, lang: str, apply: bool, images: bool, prune: bool, mar
     if len(seen) < min_products:
         raise GuardError(EXIT_GUARD, f"only {len(seen)} product(s) selected, --min-products is {min_products}: refusing to continue")
     existing = sorted(coll.glob("*.md")) if coll.exists() else []
-    generated = [f for f in existing if MARK in f.read_text(encoding="utf-8", errors="ignore")[:400]]
+    generated = [f for f in existing if is_generated(f.read_text(encoding="utf-8", errors="ignore")[:400])]
     for s in seen:
-        f = coll / f"{s}.md"
+        f = inside(coll, coll / f"{s}.md")
+        inside(site / "assets" / "products", site / "assets" / "products" / s)
         if f.exists() and f not in generated:
             raise GuardError(EXIT_COLLISION, f"{f} exists and is not generated by this script: rename the product or the file, nothing was written")
     to_prune = [f for f in generated if f"{f.stem}" not in seen] if prune else []
@@ -264,7 +305,27 @@ def sync(api, site: Path, lang: str, apply: bool, images: bool, prune: bool, mar
         if len(to_prune) >= 2 and len(to_prune) > max_prune_ratio * len(generated):
             raise GuardError(EXIT_GUARD, f"the run would remove {len(to_prune)} of {len(generated)} generated pages "
                                          f"(limit {int(max_prune_ratio * 100)} %): refusing (use --force-prune after checking Dolibarr)")
-    # ---- apply phase ----
+    if data_file and shop and not force_prune:                             # the checkout data must not collapse because Dolibarr answered thinly
+        old = site / data_file
+        try:
+            before = len(json.loads(old.read_text(encoding="utf-8")).get("products", {})) if old.exists() else 0
+        except ValueError:
+            before = 0
+        if before and (not seen or (before - len(seen) >= 2 and before - len(seen) > max_prune_ratio * before)):
+            raise GuardError(EXIT_GUARD, f"the checkout data file would shrink from {before} to {len(seen)} products: refusing (use --force-prune)")
+    # ---- apply phase (anything failing from here on leaves a partial but idempotent state: re-run to finish) ----
+    try:
+        _apply(api, site, lang, apply, images, collection, layout, currency, include, out, mode, shop, publish_field, stock_policy, permalink,
+               data_file, max_image_px, to_mark, seen, coll, to_prune, res)
+    except (GuardError, ApplyError):
+        raise
+    except Exception as e:
+        raise ApplyError(f"{type(e).__name__}: {e}") from e
+    return res
+
+
+def _apply(api, site, lang, apply, images, collection, layout, currency, include, out, mode, shop, publish_field, stock_policy, permalink,
+           data_file, max_image_px, to_mark, seen, coll, to_prune, res):
     for p in to_mark:
         out(f"[{'MARK ' if apply else 'DRY  '}] {opt(p, 'public_ref')} website_status=listed")
         if apply:
@@ -272,10 +333,11 @@ def sync(api, site: Path, lang: str, apply: bool, images: bool, prune: bool, mar
             p.setdefault("array_options", {})["options_website_status"] = "listed"
     catalogue: dict[str, dict] = {}
     kw = dict(mode=mode, stock_policy=stock_policy, permalink=permalink)
+    res["published"] = len(seen)
     for s, p in seen.items():
         imgs: list[str] = []
         if images:
-            sdir = site / "assets" / "products" / s
+            sdir = inside(site / "assets" / "products", site / "assets" / "products" / s)
             manifest_path = sdir / ".sync.json"
             try:
                 manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
@@ -284,16 +346,18 @@ def sync(api, site: Path, lang: str, apply: bool, images: bool, prune: bool, mar
             changed = False
             for d in sorted(api.documents(p["id"]), key=lambda d: d.get("name", "")):
                 n = d.get("name", "")
-                if not IMG_RE.search(n) or "/" in n or n.startswith("."):
+                if not IMG_RE.search(n) or Path(n).name != n or n.startswith("."):
                     continue
                 imgs.append(f"/assets/products/{s}/{n}")
                 stamp = f"{d.get('size', '')}:{d.get('date', '')}"
                 dest = sdir / n
                 if apply and (not dest.exists() or (n in manifest and manifest[n] != stamp)):
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_bytes(shrink(api.download(p["ref"], n), max_image_px))
+                    atomic_write(dest, shrink(api.download(p["ref"], n), max_image_px))
                     manifest[n] = stamp
                     res["images"] += 1
+                    changed = True
+                elif apply and n not in manifest:                          # photo from before the manifest existed: remember it from now on
+                    manifest[n] = stamp
                     changed = True
             if apply and changed and shop:                              # resale keeps its historical layout: photos only, no manifest
                 atomic_write(manifest_path, json.dumps(manifest, sort_keys=True, indent=1) + "\n")
@@ -308,17 +372,20 @@ def sync(api, site: Path, lang: str, apply: bool, images: bool, prune: bool, mar
         catalogue[str(fm.get("sku") or fm.get("product_id") or s)] = (
             {k: fm[k] for k in ("title", "currency", "status", "permalink", "image", "stock") if k in fm}
             | {"price_cents": int(round(fm["price"] * 100)), "slug": s})
-    res["published"] = len(seen)
     for f in to_prune:
         out(f"[{'PRUNE' if apply else 'DRY  '}] {f}")
         res["pruned"].append(str(f))
         if apply:
             f.unlink()
             adir = site / "assets" / "products" / f.stem
-            if (adir / ".sync.json").exists():                          # only photo folders this script created
+            if adir.is_dir() and not adir.is_symlink() and (adir / ".sync.json").is_file():   # only photo folders this script created
                 for x in adir.iterdir():
-                    x.unlink()
-                adir.rmdir()
+                    if x.is_file() and not x.is_symlink():
+                        x.unlink()
+                try:
+                    adir.rmdir()
+                except OSError:
+                    pass
     if data_file and shop:
         target = site / data_file
         text = json.dumps({"products": dict(sorted(catalogue.items()))}, ensure_ascii=False, indent=1, sort_keys=True) + "\n"
@@ -327,7 +394,6 @@ def sync(api, site: Path, lang: str, apply: bool, images: bool, prune: bool, mar
             res["data_file"] = str(target)
             if apply:
                 atomic_write(target, text)
-    return res
 
 
 def summary_markdown(r: dict, mode: str, applied: bool) -> str:
@@ -365,6 +431,8 @@ def main(argv=None) -> int:
     ap.add_argument("--apply", action="store_true", help="write (default is a dry run)")
     ap.add_argument("--list", action="store_true", help="accepted for readability; the default is already a dry run")
     a = ap.parse_args(argv)
+    if a.mode == "shop" and a.mark:
+        ap.error("--mark is for resale mode only (in shop mode it would overwrite the field that publishes products)")
     cfg = MODES[a.mode]
     key = os.environ.get("DOLIBARR_API_KEY") or os.environ.get("DOLIBARR_APIKEY")
     if not key or not os.environ.get("DOLIBARR_URL"):
@@ -379,7 +447,10 @@ def main(argv=None) -> int:
     except GuardError as e:
         print(f"STOPPED: {e}", file=sys.stderr)
         return e.code
-    except (urllib.error.URLError, TimeoutError, ValueError) as e:                # never prints the key (it travels in a header)
+    except ApplyError as e:
+        print(f"STOPPED while writing: {e}. Some files or Dolibarr marks may already be changed; the run is idempotent, fix the cause and re-run", file=sys.stderr)
+        return EXIT_APPLY
+    except (urllib.error.URLError, TimeoutError, ValueError) as e:                # plan phase only: nothing written yet. Never prints the key (header)
         print(f"STOPPED: Dolibarr API problem ({type(e).__name__}: {e}); nothing was written or removed", file=sys.stderr)
         return EXIT_API
     print(f"# marked {len(r['marked'])}, pages {len(r['written'])}, images {r['images']}, pruned {len(r['pruned'])}, mode={'APPLY' if a.apply else 'DRY RUN'}")
