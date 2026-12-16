@@ -515,3 +515,13 @@ def test_shop_photo_name_with_quote_or_space_is_skipped(tmp_path):
     assert sorted(x.name for x in (tmp_path / "assets/products").rglob("*.*") if x.suffix.lower() == ".jpg") == ["ok-1_2.JPG"]
     page = next((tmp_path / "_products/dolibarr/fr").glob("*.md")).read_text()
     assert '"' not in page.split("image:")[1].split("\n")[0].strip()[1:-1]
+
+
+def test_shop_body_cannot_become_markdown_attributes_or_js_links():
+    p = shop_prod(1, "Robe")
+    p["description"] = 'Belle robe\n{: onmouseover="alert(2)" }\n\n[clic](javascript:alert(3)) <script>x</script> {{ 7*7 }}'
+    out = m.render(p, "fr", [], "shop-product", "EUR", "", mode="shop")
+    body = out.split("---\n", 2)[2]
+    for bad in ("{:", "](", "<script", "{{", "onmouseover=\""):
+        assert bad not in body, bad
+    assert body.strip().startswith("<p>") and body.strip().endswith("</p>")
