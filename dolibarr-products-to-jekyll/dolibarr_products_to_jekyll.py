@@ -225,7 +225,11 @@ def render(p: dict, lang: str, images: list[str], layout: str, currency: str, in
     tail = f"\n\n{{% include {include} %}}\n" if include else "\n"
     body = to_text(p.get("description"))
     if kw.get("mode") == "shop":
-        body = html.escape(body, quote=False)
+        # Block HTML, never Markdown: kramdown would turn "{: onmouseover=..}" or "[x](javascript:..)" into live attributes/links.
+        paras = [x.strip() for x in re.split(r"\n\s*\n", body) if x.strip()]
+        body = "\n\n".join("<p>" + html.escape(x, quote=True).replace("\n", "<br>") + "</p>" for x in paras)
+        for ch, ent in (("{", "&#123;"), ("}", "&#125;"), ("[", "&#91;"), ("]", "&#93;"), ("*", "&#42;"), ("_", "&#95;"), ("`", "&#96;")):
+            body = body.replace(ch, ent)
     return "\n".join(lines) + f"\n\n{liquid_safe(body)}" + tail
 
 
