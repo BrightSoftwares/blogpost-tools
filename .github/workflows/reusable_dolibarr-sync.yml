@@ -1,0 +1,220 @@
+name: Reusable - Dolibarr products to Jekyll
+
+# Publishes Dolibarr products to the calling Jekyll site (script: dolibarr-products-to-jekyll/ in this repo, so sites keep no copy).
+# Safe by default: dry run. With dry_run=false it writes the pages, commits ONLY the generated paths and (optionally) starts the
+# site's deploy workflow (a push made with GITHUB_TOKEN does not start other workflows, so the deploy is started explicitly).
+#
+# Caller (about 20 lines; apply only on the default branch), in the site repo, e.g. .github/workflows/dolibarr-sync.yml:
+#
+#   name: Dolibarr sync
+#   on:
+#     schedule: [{cron: '17 4 * * *'}]
+#     workflow_dispatch:
+#       inputs: {apply: {type: boolean, default: false}}
+#   concurrency: {group: dolibarr-sync, cancel-in-progress: false}
+#   jobs:
+#     sync:
+#       permissions: {contents: write, actions: write}
+#       uses: BrightSoftwares/blogpost-tools/.github/workflows/reusable_dolibarr-sync.yml@main
+#       with:
+#         mode: shop
+#         dry_run: ${{ !(inputs.apply == true || (github.event_name == 'schedule' && vars.DOLIBARR_SYNC_APPLY == 'true')) }}
+#         deploy_workflow: jekyll.yml
+#       secrets:
+#         DOLIBARR_URL: ${{ secrets.MBF_DOLIBARR_URL }}
+#         DOLIBARR_API_KEY: ${{ secrets.MBF_DOLIBARR_API_KEY }}
+#
+# Shop mode writes one shared data file: use a single language (langs: fr).
+# Exit codes of the script (job goes red, nothing half-published): 2 secrets missing, 3 guard (too many removals / thin Dolibarr answer),
+# 4 name collision, 5 Dolibarr API problem, 6 failure while writing (idempotent: fix and re-run).
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: 'resale (marketplace links) or shop (price, SKU, checkout data file)'
+        type: string
+        default: 'resale'
+      langs:
+        description: 'Space separated languages to generate'
+        type: string
+        default: 'fr'
+      dry_run:
+        description: 'Show what would change, write nothing'
+        type: boolean
+        default: true
+      extra_args:
+        description: 'Extra arguments for the script (e.g. --stock-policy track --publish-field website_publish --publish-values 1)'
+        type: string
+        default: ''
+      data_file:
+        description: 'shop: checkout data file, relative to the site root'
+        type: string
+        default: '_data/dolibarr_products.json'
+      max_image_px:
+        description: 'Shrink photos to this size (0 = keep)'
+        type: number
+        default: 1200
+      min_products:
+        description: 'Refuse to continue if fewer products are selected (0 = no limit)'
+        type: number
+        default: 0
+      commit_paths:
+        description: 'Paths the workflow may commit (space separated). Nothing else is ever added.'
+        type: string
+        default: '_products assets/products _data/dolibarr_products.json'
+      deploy_workflow:
+        description: 'Workflow file to start after a commit (e.g. jekyll.yml). Empty = none.'
+        type: string
+        default: ''
+      tools_ref:
+        description: 'Ref of blogpost-tools that holds the script (pin a tag or branch to test a change)'
+        type: string
+        default: 'main'
+      runs_on:
+        description: 'Runner label'
+        type: string
+        default: 'ubuntu-latest'
+    secrets:
+      DOLIBARR_URL:
+        required: true
+      DOLIBARR_API_KEY:
+        required: true
+    outputs:
+      changed:
+        description: 'true when a commit was pushed'
+        value: ${{ jobs.sync.outputs.changed }}
+
+jobs:
+  sync:
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 30
+    outputs:
+      changed: ${{ steps.commit.outputs.changed }}
+    steps:
+      - name: Check the secrets exist
+        env:
+          URL: ${{ secrets.DOLIBARR_URL }}
+          KEY: ${{ secrets.DOLIBARR_API_KEY }}
+        run: |
+          if [ -z "$URL" ] || [ -z "$KEY" ]; then
+            echo "::error::DOLIBARR_URL or DOLIBARR_API_KEY is empty. Add the repository (or organization) secrets the caller maps to them."
+            exit 2
+          fi
+          echo "::add-mask::$KEY"
+          echo "::add-mask::$URL"
+      - name: Apply only on the default branch
+        if: ${{ !inputs.dry_run }}
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # the payload of a schedule event has no repository: ask the API
+          [ -n "$DEFAULT_BRANCH" ] || DEFAULT_BRANCH=$(gh api "repos/$GH_REPO" --jq .default_branch)
+          if [ "$REF_TYPE" != branch ] || [ "$REF_NAME" != "$DEFAULT_BRANCH" ]; then
+            echo "::error::Writing mode is only allowed on the default branch ($DEFAULT_BRANCH), not on $REF_TYPE $REF_NAME. Run it as a dry run instead."
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+      - name: Checkout the sync script
+        uses: actions/checkout@v4
+        with:
+          repository: BrightSoftwares/blogpost-tools
+          ref: ${{ inputs.tools_ref }}
+          path: .bpt-tools
+          sparse-checkout: dolibarr-products-to-jekyll
+      - name: Look for a system Python 3.9+ (self-hosted runners have no tool cache)
+        id: syspy
+        run: |
+          if command -v python3 >/dev/null && python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)'; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-python@v5
+        if: ${{ steps.syspy.outputs.ok != 'true' }}
+        with:
+          python-version: '3.11'
+      - name: Python environment (Pillow optional, photos stay full size without it)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/dolvenv"
+          "$RUNNER_TEMP/dolvenv/bin/python" -m pip install --quiet pillow || echo "::warning::Pillow not installed: photos will not be shrunk"
+          echo "$RUNNER_TEMP/dolvenv/bin" >> "$GITHUB_PATH"
+      - name: Sync
+        id: sync
+        env:
+          DOLIBARR_URL: ${{ secrets.DOLIBARR_URL }}
+          DOLIBARR_API_KEY: ${{ secrets.DOLIBARR_API_KEY }}
+          MODE: ${{ inputs.mode }}
+          LANGS: ${{ inputs.langs }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          EXTRA: ${{ inputs.extra_args }}
+          DATA_FILE: ${{ inputs.data_file }}
+          MAX_PX: ${{ inputs.max_image_px }}
+          MIN_PRODUCTS: ${{ inputs.min_products }}
+        run: |
+          set -u
+          args=(--site-dir . --mode "$MODE" --images --prune --max-image-px "$MAX_PX" --min-products "$MIN_PRODUCTS" --summary-file "$GITHUB_STEP_SUMMARY")
+          [ "$MODE" = shop ] && [ -n "$DATA_FILE" ] && args+=(--data-file "$DATA_FILE")
+          [ "$MODE" = resale ] && args+=(--mark)
+          [ "$DRY_RUN" = "true" ] || args+=(--apply)
+          rc=0
+          for lang in $LANGS; do
+            echo "::group::language $lang"
+            # shellcheck disable=SC2086
+            python .bpt-tools/dolibarr-products-to-jekyll/dolibarr_products_to_jekyll.py "${args[@]}" --lang "$lang" $EXTRA || rc=$?
+            echo "::endgroup::"
+            [ "$rc" = 0 ] || break
+          done
+          case "$rc" in
+            0) ;;
+            2) echo "::error::Dolibarr secrets missing or empty." ;;
+            3) echo "::error::Safety guard stopped the run: Dolibarr answered with far fewer products/texts/photos than the site holds. Check Dolibarr, then re-run; nothing was changed." ;;
+            4) echo "::error::Name collision: a hand-made page or two products share a name/SKU. Nothing was written." ;;
+            5) echo "::error::Dolibarr API problem (down, wrong key, firewall). Nothing was written; the site keeps its previous products." ;;
+            6) echo "::error::Failure while writing files. Re-run once the cause is fixed (the run is idempotent)." ;;
+            *) echo "::error::Unexpected failure (code $rc)." ;;
+          esac
+          exit "$rc"
+      - name: Commit the generated files only
+        id: commit
+        if: ${{ !inputs.dry_run }}
+        env:
+          COMMIT_PATHS: ${{ inputs.commit_paths }}
+        run: |
+          set -eu
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # stage only paths that exist or are tracked (a missing path would make git add fail)
+          set -f
+          for p in $COMMIT_PATHS; do
+            if [ -e "$p" ] || git ls-files --error-unmatch -- "$p" >/dev/null 2>&1; then git add -A -- "$p"; fi
+          done
+          set +f
+          if git diff --cached --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "No product change: nothing to commit." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # the staged set is limited to the allowed paths by the loop above
+          n=$(git diff --cached --name-only | wc -l)
+          echo "Committing $n files." >> "$GITHUB_STEP_SUMMARY"
+          git commit -q -m "chore(dolibarr): sync products ($n files)"
+          for i in 1 2 3; do
+            git pull --rebase -q origin "${GITHUB_REF_NAME}" && git push -q origin "HEAD:${GITHUB_REF_NAME}" && ok=1 && break
+            git rebase --abort >/dev/null 2>&1 || true
+            [ "$i" = 3 ] || sleep $((i * 10))
+          done
+          [ "${ok:-0}" = 1 ] || { echo "::error::push failed after 3 attempts"; exit 1; }
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+      - name: Start the site deploy
+        if: ${{ !inputs.dry_run && steps.commit.outputs.changed == 'true' && inputs.deploy_workflow != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPLOY: ${{ inputs.deploy_workflow }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh workflow run "$DEPLOY" --ref "$GITHUB_REF_NAME"
+          echo "Deploy workflow \`$DEPLOY\` started." >> "$GITHUB_STEP_SUMMARY"
