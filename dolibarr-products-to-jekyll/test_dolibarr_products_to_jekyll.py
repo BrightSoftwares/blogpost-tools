@@ -504,3 +504,14 @@ def test_photo_removed_in_dolibarr_leaves_the_site(tmp_path):
     m.sync(api, tmp_path, "fr", **args)
     d = tmp_path / "assets/products/mbf-001-robe"
     assert (d / "a.jpg").exists() and not (d / "b.jpg").exists()
+
+
+def test_shop_photo_name_with_quote_or_space_is_skipped(tmp_path):
+    bad = ['x" onerror="alert(1) a.jpg', "a b.jpg", "a'b.jpg", "a<b>.jpg", "é.jpg"]
+
+    class Docs(Fake):
+        def documents(self, pid): return [{"name": n} for n in bad] + [{"name": "ok-1_2.JPG", "size": "1", "date": "d"}]
+    m.sync(Docs([shop_prod(1, "Robe")]), tmp_path, "fr", True, True, False, False, "_products/dolibarr/{lang}", "shop-product", "EUR", "", mode="shop", out=lambda s: None)
+    assert sorted(x.name for x in (tmp_path / "assets/products").rglob("*.*") if x.suffix.lower() == ".jpg") == ["ok-1_2.JPG"]
+    page = next((tmp_path / "_products/dolibarr/fr").glob("*.md")).read_text()
+    assert '"' not in page.split("image:")[1].split("\n")[0].strip()[1:-1]

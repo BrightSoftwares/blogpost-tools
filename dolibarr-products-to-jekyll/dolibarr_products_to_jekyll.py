@@ -47,6 +47,7 @@ CONDITION_LABEL = {"fr": {"new": "Neuf", "like_new": "Comme neuf", "good": "Bon 
 BUY_LABEL = {"fr": "Acheter sur {}", "en": "Buy on {}"}
 STATUS = {"listed": "available", "reserved": "reserved", "sold": "sold"}
 IMG_RE = re.compile(r"\.(jpe?g|png|webp)$", re.I)
+SAFE_IMG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.(jpe?g|png|webp)$", re.I)   # shop: a photo name ends up in HTML attributes and URLs
 TRUE_VALUES = ("1", "true", "yes", "oui", "on")
 # Defaults per mode. The CLI overrides any of them.
 MODES = {
@@ -376,7 +377,7 @@ def _apply(api, site, lang, apply, images, collection, layout, currency, include
             changed = False
             for d in sorted(docs.get(s, []), key=lambda d: d.get("name", "")):
                 n = d.get("name", "")
-                if not IMG_RE.search(n) or Path(n).name != n or n.startswith("."):
+                if not IMG_RE.search(n) or Path(n).name != n or n.startswith(".") or (shop and not SAFE_IMG_RE.match(n)):
                     continue
                 imgs.append(f"/assets/products/{s}/{n}")
                 stamp = f"{d.get('size', '')}:{d.get('date', '')}"
