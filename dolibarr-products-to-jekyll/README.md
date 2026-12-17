@@ -40,3 +40,9 @@ python3 dolibarr_products_to_jekyll.py --site-dir ../my-site --mode shop --lang 
 - Optional Dolibarr extrafield `website_category` sets the page category in `shop` mode (default `boutique`); resale mode ignores it (default `occasion`).
 - Shop pages: markup that Dolibarr text carries (even entity-encoded) is escaped, never live HTML. Characters YAML refuses (C0/C1 controls, line separators, lone surrogates) are removed from every text field.
 - A Dolibarr glitch that answers thinly (missing descriptions or photos, fewer products) is stopped by the guards when it touches 2+ pages and more than 30 % of them. A smaller loss goes through, and several consecutive small runs could add up: keep the daily run's summary visible and the git history (every run is one revertable commit).
+
+## Shop mode: categories, tags, sizes, FCFA and catalog file (added 2026-12-17)
+
+- Dolibarr product categories are exported to the page front matter: a category whose **parent** is named `Tags` becomes a tag, parent `Tailles` becomes a size, a product in category `Populaires` or `Notre sélection` is `featured` (catalog file only); every other category is a category.
+- `price_xof` = the euro price converted at the fixed peg 655.957 and rounded **up** (below 10 000 to the next 50, from 10 000 to the next 10: 1234 -> 1250, 13113 -> 13120). Shown next to the euro price.
+- `--catalog-file _data/products.yml` also writes the whole published catalog in the WooCommerce shape the Belle theme reads (JSON content, valid YAML) so shop, home, category and cart pages keep working unchanged.

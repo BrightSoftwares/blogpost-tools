@@ -525,3 +525,46 @@ def test_shop_body_cannot_become_markdown_attributes_or_js_links():
     for bad in ("{:", "](", "<script", "{{", "onmouseover=\""):
         assert bad not in body, bad
     assert body.strip().startswith("<p>") and body.strip().endswith("</p>")
+
+
+def test_xof_rounding_examples_from_the_owner():
+    assert m.xof_round(1234 / m.XOF_RATE) == 1250 and m.xof_round(13113 / m.XOF_RATE) == 13120
+    assert m.xof_round(7.0) == 4600 and m.xof_round(0) == 0 and m.xof_round(100.0) == 65600
+
+
+def test_taxonomy_splits_categories_tags_sizes_and_featured():
+    t = m.taxonomy([{"label": "Robes", "parent": ""}, {"label": "Fête", "parent": "Tags"}, {"label": "M", "parent": "Tailles"}, {"label": "Populaires", "parent": ""}])
+    assert t == {"categories": ["Robes"], "tags": ["Fête"], "sizes": ["M"], "featured": True}
+
+
+def test_shop_catalog_file_and_front_matter_have_categories_and_both_prices(tmp_path):
+    class Cats(Fake):
+        def product_categories(self): return {"1": [{"label": "Robes", "parent": ""}, {"label": "Soirée", "parent": "Tags"}, {"label": "L", "parent": "Tailles"}]}
+    p = shop_prod(1, "Robe rouge")
+    m.sync(Cats([p]), tmp_path, "fr", apply=True, images=False, prune=False, mark=False, collection="_products/dolibarr/{lang}", layout="shop-product",
+           currency="EUR", include="", out=lambda s: None, mode="shop", catalog_file="_data/products.yml", permalink="/products/{slug}/")
+    import json as _j
+    data = _j.loads((tmp_path / "_data/products.yml").read_text().split("\n", 1)[1])
+    assert len(data) == 1 and data[0]["status"] == "publish" and data[0]["categories"] == ["Robes"] and data[0]["tags"] == ["Soirée"] and data[0]["sizes"] == ["L"]
+    assert data[0]["price_xof"] > 0 and data[0]["permalink"].startswith("/products/")
+    page = next((tmp_path / "_products/dolibarr/fr").glob("*.md")).read_text()
+    assert 'categories: ["Robes"]' in page and "price_xof:" in page
+
+
+def test_catalog_escapes_markup_and_control_chars_and_api_errors_stop_the_run(tmp_path):
+    class Cats(Fake):
+        def product_categories(self): return {"1": [{"label": "Ro\x9bbes", "parent": ""}]}
+    p = shop_prod(1, "Robe <b>x</b>", description="&lt;img src=x onerror=alert(1)&gt;")
+    m.sync(Cats([p]), tmp_path, "fr", apply=True, images=False, prune=False, mark=False, collection="_products/dolibarr/{lang}", layout="shop-product",
+           currency="EUR", include="", out=lambda s: None, mode="shop", catalog_file="_data/products.yml")
+    import json as _j
+    d = _j.loads((tmp_path / "_data/products.yml").read_text().split("\n", 1)[1])[0]
+    assert "<img" not in d["description"] and "&lt;img" in d["description"] and "<b>" not in d["name"] and d["categories"] == ["Robes"]
+
+    class Boom(Fake):
+        def product_categories(self): raise m.urllib.error.HTTPError("u", 500, "err", {}, None)
+    with pytest.raises(m.urllib.error.HTTPError):
+        m.sync(Boom([shop_prod(2, "Autre")]), tmp_path / "b", "fr", apply=True, images=False, prune=False, mark=False, collection="_products/dolibarr/{lang}",
+               layout="shop-product", currency="EUR", include="", out=lambda s: None, mode="shop")
+    with pytest.raises(m.GuardError):
+        m.sync(Fake([]), tmp_path, "fr", apply=False, images=False, prune=False, mark=False, collection="x", layout="l", currency="EUR", include="", mode="shop", catalog_file="../x.yml")
