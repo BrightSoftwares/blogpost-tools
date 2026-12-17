@@ -110,15 +110,19 @@ class Dolibarr:
         """product id -> [{label, parent}] from the Dolibarr product categories. Empty on any API problem (categories are optional)."""
         try:
             cats = self._req("GET", "/categories?type=product&limit=500&sortfield=t.rowid&sortorder=ASC") or []
-        except (urllib.error.HTTPError, OSError, ValueError):
-            return {}
+        except urllib.error.HTTPError as e:
+            if e.code == 404:                                              # no category at all
+                return {}
+            raise                                                          # any other answer is a glitch: plan phase, nothing is written
         label = {str(c.get("id")): c.get("label", "") for c in cats}
         res: dict[str, list[dict]] = {}
         for c in cats:
             try:
                 objs = self._req("GET", f"/categories/{c['id']}/objects?type=product&limit=1000") or []
-            except urllib.error.HTTPError:
-                continue                                                   # 404 = no product in that category
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    continue                                               # 404 = no product in that category
+                raise
             for o in objs:
                 res.setdefault(str(o.get("id")), []).append({"label": c.get("label", ""), "parent": label.get(str(c.get("fk_parent")), "")})
         return res
@@ -150,7 +154,7 @@ def taxonomy(cats: list[dict]) -> dict:
     """Split a product's Dolibarr categories into categories / tags / sizes and a featured flag (names are matched without accents or case)."""
     out = {"categories": [], "tags": [], "sizes": [], "featured": False}
     for c in cats or []:
-        lab, par = (c.get("label") or "").strip(), slugify(c.get("parent") or "")
+        lab, par = CTRL_RE.sub("", c.get("label") or "").strip(), slugify(c.get("parent") or "")
         if not lab:
             continue
         if par in TAG_PARENTS:
@@ -265,7 +269,7 @@ def front_matter(p: dict, lang: str, images: list[str], layout: str, currency: s
         for k in ("categories", "tags", "sizes"):
             if tx.get(k):
                 fm[k] = tx[k]
-        if tx.get("categories"):
+        if tx.get("categories") and not opt(p, "website_category"):
             fm["category"] = tx["categories"][0]
     if images:
         fm["image"], fm["images"] = images[0], images
@@ -331,6 +335,12 @@ def sync(api, site: Path, lang: str, apply: bool, images: bool, prune: bool, mar
          permalink: str = "/{lang}/products/{slug}/", data_file: str | None = None, max_prune_ratio: float = 0.3, force_prune: bool = False,
          min_products: int = 0, max_image_px: int = 0, catalog_file: str | None = None) -> dict:
     cfg = MODES[mode]
+    if catalog_file:
+        if mode != "shop":
+            raise GuardError(EXIT_GUARD, "--catalog-file is for shop mode only")
+        inside(site, site / catalog_file)
+        if data_file and Path(catalog_file) == Path(data_file):
+            raise GuardError(EXIT_GUARD, "--catalog-file and --data-file must be different files")
     publish_field = publish_field or cfg["publish_field"]
     publish_values = tuple(v.strip().lower() for v in (publish_values or cfg["publish_values"]))
     shop = mode == "shop"
@@ -484,11 +494,15 @@ def _apply(api, site, lang, apply, images, collection, layout, currency, include
             created = int(to_float(p.get("date_creation")))
             tx = p.get("_taxo") or {}
             stock_q = int(fm.get("stock", 0)) if "stock" in fm else None
-            catalog.append({"id": str(p["id"]), "name": fm["title"], "slug": s, "sku": fm.get("sku"), "status": "publish", "type": "simple",
+            esc = lambda v: html.escape(v, quote=False)                     # theme prints these raw: no markup may come from Dolibarr
+            body = "\n\n".join("<p>" + html.escape(x.strip(), quote=True).replace("\n", "<br>") + "</p>"
+                                for x in re.split(r"\n\s*\n", to_text(p.get("description"))) if x.strip())
+            catalog.append({"id": str(p["id"]), "name": html.escape(fm["title"], quote=True), "slug": s, "sku": fm.get("sku"), "status": "publish", "type": "simple",
                             "price": f"{fm['price']:.2f}", "regular_price": f"{fm['price']:.2f}", "sale_price": "", "on_sale": False,
                             "price_xof": fm["price_xof"], "currency": currency, "permalink": fm["permalink"],
-                            "short_description": fm.get("description", ""), "description": to_text(p.get("description")),
-                            "images": imgs, "categories": tx.get("categories", []), "tags": tx.get("tags", []), "sizes": tx.get("sizes", []),
+                            "short_description": fm.get("description", ""), "description": body,
+                            "images": imgs, "categories": [esc(x) for x in tx.get("categories", [])], "tags": [esc(x) for x in tx.get("tags", [])],
+                            "sizes": [esc(x) for x in tx.get("sizes", [])],
                             "featured": bool(tx.get("featured")), "stock_status": "outofstock" if fm["status"] == "out_of_stock" else "instock",
                             "manage_stock": stock_q is not None, "stock_quantity": stock_q,
                             "date_created": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(created)) if created else "",
