@@ -549,3 +549,22 @@ def test_shop_catalog_file_and_front_matter_have_categories_and_both_prices(tmp_
     assert data[0]["price_xof"] > 0 and data[0]["permalink"].startswith("/products/")
     page = next((tmp_path / "_products/dolibarr/fr").glob("*.md")).read_text()
     assert 'categories: ["Robes"]' in page and "price_xof:" in page
+
+
+def test_catalog_escapes_markup_and_control_chars_and_api_errors_stop_the_run(tmp_path):
+    class Cats(Fake):
+        def product_categories(self): return {"1": [{"label": "Ro\x9bbes", "parent": ""}]}
+    p = shop_prod(1, "Robe <b>x</b>", description="&lt;img src=x onerror=alert(1)&gt;")
+    m.sync(Cats([p]), tmp_path, "fr", apply=True, images=False, prune=False, mark=False, collection="_products/dolibarr/{lang}", layout="shop-product",
+           currency="EUR", include="", out=lambda s: None, mode="shop", catalog_file="_data/products.yml")
+    import json as _j
+    d = _j.loads((tmp_path / "_data/products.yml").read_text().split("\n", 1)[1])[0]
+    assert "<img" not in d["description"] and "&lt;img" in d["description"] and "<b>" not in d["name"] and d["categories"] == ["Robes"]
+
+    class Boom(Fake):
+        def product_categories(self): raise m.urllib.error.HTTPError("u", 500, "err", {}, None)
+    with pytest.raises(m.urllib.error.HTTPError):
+        m.sync(Boom([shop_prod(2, "Autre")]), tmp_path / "b", "fr", apply=True, images=False, prune=False, mark=False, collection="_products/dolibarr/{lang}",
+               layout="shop-product", currency="EUR", include="", out=lambda s: None, mode="shop")
+    with pytest.raises(m.GuardError):
+        m.sync(Fake([]), tmp_path, "fr", apply=False, images=False, prune=False, mark=False, collection="x", layout="l", currency="EUR", include="", mode="shop", catalog_file="../x.yml")
