@@ -497,7 +497,7 @@ def _apply(api, site, lang, apply, images, collection, layout, currency, include
             esc = lambda v: html.escape(v, quote=False)                     # theme prints these raw: no markup may come from Dolibarr
             body = "\n\n".join("<p>" + html.escape(x.strip(), quote=True).replace("\n", "<br>") + "</p>"
                                 for x in re.split(r"\n\s*\n", to_text(p.get("description"))) if x.strip())
-            catalog.append({"id": str(p["id"]), "name": html.escape(fm["title"], quote=True), "slug": s, "sku": fm.get("sku"), "status": "publish", "type": "simple",
+            catalog.append({"id": str(p["id"]), "name": html.escape(fm["title"], quote=True).replace("&#x27;", "'"),   # apostrophes stay readable (attributes are double-quoted) "slug": s, "sku": fm.get("sku"), "status": "publish", "type": "simple",
                             "price": f"{fm['price']:.2f}", "regular_price": f"{fm['price']:.2f}", "sale_price": "", "on_sale": False,
                             "price_xof": fm["price_xof"], "currency": currency, "permalink": fm["permalink"],
                             "short_description": fm.get("description", ""), "description": body,
