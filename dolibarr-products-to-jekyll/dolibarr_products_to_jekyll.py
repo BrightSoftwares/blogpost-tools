@@ -34,6 +34,7 @@ import math
 import os
 import re
 import sys
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -57,6 +58,11 @@ MODES = {
              "layout": "shop-product", "include": "", "category": "boutique"},
 }
 MAX_PRICE = 1_000_000
+XOF_RATE = 655.957                                                          # fixed CFA franc / euro peg (currency-board constant, not a live rate)
+TAG_PARENTS = ("tags", "etiquettes", "mots-cles")                           # Dolibarr product categories whose PARENT has one of these names become tags
+SIZE_PARENTS = ("tailles", "taille", "sizes")                               # ... or sizes
+FEATURED_LABELS = ("populaires", "notre selection", "selection")           # a product in one of these categories is "featured" (home + popular widgets)
+NEW_DAYS = 45                                                               # shop catalog: created less than this many days ago = is_new
 MIN_PRICE = 0.01                                                            # a price that rounds to 0 cents is never published
 EXIT_GUARD, EXIT_COLLISION, EXIT_API, EXIT_APPLY = 3, 4, 5, 6
 CTRL_RE = re.compile('[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff\ufffe\uffff]')   # what YAML refuses, plus line separators
@@ -100,6 +106,23 @@ class Dolibarr:
                 return out
             page += 1
 
+    def product_categories(self) -> dict[str, list[dict]]:
+        """product id -> [{label, parent}] from the Dolibarr product categories. Empty on any API problem (categories are optional)."""
+        try:
+            cats = self._req("GET", "/categories?type=product&limit=500&sortfield=t.rowid&sortorder=ASC") or []
+        except (urllib.error.HTTPError, OSError, ValueError):
+            return {}
+        label = {str(c.get("id")): c.get("label", "") for c in cats}
+        res: dict[str, list[dict]] = {}
+        for c in cats:
+            try:
+                objs = self._req("GET", f"/categories/{c['id']}/objects?type=product&limit=1000") or []
+            except urllib.error.HTTPError:
+                continue                                                   # 404 = no product in that category
+            for o in objs:
+                res.setdefault(str(o.get("id")), []).append({"label": c.get("label", ""), "parent": label.get(str(c.get("fk_parent")), "")})
+        return res
+
     def documents(self, product_id) -> list[dict]:
         try:
             return self._req("GET", f"/documents?modulepart=product&id={product_id}") or []
@@ -114,6 +137,31 @@ class Dolibarr:
 
     def update(self, product_id, body: dict):
         return self._req("PUT", f"/products/{product_id}", body)
+
+
+def xof_round(eur: float) -> int:
+    """Euro price shown in FCFA, rounded UP: below 10 000 to the next 50, from 10 000 to the next 10 (1234 -> 1250, 13113 -> 13120)."""
+    x = max(eur, 0.0) * XOF_RATE
+    step = 50 if x < 10000 else 10
+    return int(math.ceil(x / step - 1e-9) * step)
+
+
+def taxonomy(cats: list[dict]) -> dict:
+    """Split a product's Dolibarr categories into categories / tags / sizes and a featured flag (names are matched without accents or case)."""
+    out = {"categories": [], "tags": [], "sizes": [], "featured": False}
+    for c in cats or []:
+        lab, par = (c.get("label") or "").strip(), slugify(c.get("parent") or "")
+        if not lab:
+            continue
+        if par in TAG_PARENTS:
+            out["tags"].append(lab)
+        elif par in SIZE_PARENTS:
+            out["sizes"].append(lab)
+        elif slugify(lab).replace("-", " ") in FEATURED_LABELS:
+            out["featured"] = True
+        else:
+            out["categories"].append(lab)
+    return out
 
 
 def opt(p: dict, name: str):
@@ -212,6 +260,13 @@ def front_matter(p: dict, lang: str, images: list[str], layout: str, currency: s
         fm["status"] = "out_of_stock" if (stock_policy == "track" and goods and stock <= 0) else "available"
         if stock_policy == "track" and goods:
             fm["stock"] = max(stock, 0)
+        tx = p.get("_taxo") or {}
+        fm["price_xof"] = xof_round(fm["price"])
+        for k in ("categories", "tags", "sizes"):
+            if tx.get(k):
+                fm[k] = tx[k]
+        if tx.get("categories"):
+            fm["category"] = tx["categories"][0]
     if images:
         fm["image"], fm["images"] = images[0], images
     if not shop and buy_links(p, lang):
@@ -274,7 +329,7 @@ def atomic_write(path: Path, text: str | bytes) -> None:
 def sync(api, site: Path, lang: str, apply: bool, images: bool, prune: bool, mark: bool, collection: str, layout: str, currency: str,
          include: str, out=print, *, mode: str = "resale", publish_field: str | None = None, publish_values=None, stock_policy: str = "ignore",
          permalink: str = "/{lang}/products/{slug}/", data_file: str | None = None, max_prune_ratio: float = 0.3, force_prune: bool = False,
-         min_products: int = 0, max_image_px: int = 0) -> dict:
+         min_products: int = 0, max_image_px: int = 0, catalog_file: str | None = None) -> dict:
     cfg = MODES[mode]
     publish_field = publish_field or cfg["publish_field"]
     publish_values = tuple(v.strip().lower() for v in (publish_values or cfg["publish_values"]))
@@ -299,6 +354,9 @@ def sync(api, site: Path, lang: str, apply: bool, images: bool, prune: bool, mar
                 res["skipped"].append(f"{p.get('ref')}: no usable price")
                 out(f"[SKIP ] {p.get('ref')} has no usable price in Dolibarr, not published")
         selected = priced
+        cats = api.product_categories() if selected and hasattr(api, "product_categories") else {}
+        for p in selected:
+            p["_taxo"] = taxonomy(cats.get(str(p.get("id")), []))
     seen: dict[str, dict] = {}
     for p in selected:
         s = page_slug(p)
@@ -351,7 +409,7 @@ def sync(api, site: Path, lang: str, apply: bool, images: bool, prune: bool, mar
     # ---- apply phase (anything failing from here on leaves a partial but idempotent state: re-run to finish) ----
     try:
         _apply(api, site, lang, apply, images, collection, layout, currency, include, out, mode, shop, publish_field, stock_policy, permalink,
-               data_file, max_image_px, to_mark, seen, coll, to_prune, res, docs)
+               data_file, max_image_px, to_mark, seen, coll, to_prune, res, docs, catalog_file)
     except (GuardError, ApplyError):
         raise
     except Exception as e:
@@ -360,13 +418,14 @@ def sync(api, site: Path, lang: str, apply: bool, images: bool, prune: bool, mar
 
 
 def _apply(api, site, lang, apply, images, collection, layout, currency, include, out, mode, shop, publish_field, stock_policy, permalink,
-           data_file, max_image_px, to_mark, seen, coll, to_prune, res, docs):
+           data_file, max_image_px, to_mark, seen, coll, to_prune, res, docs, catalog_file=None):
     for p in to_mark:
         out(f"[{'MARK ' if apply else 'DRY  '}] {opt(p, 'public_ref')} website_status=listed")
         if apply:
             api.update(p["id"], {"array_options": {"options_website_status": "listed"}})
             p.setdefault("array_options", {})["options_website_status"] = "listed"
     catalogue: dict[str, dict] = {}
+    catalog: list[dict] = []
     kw = dict(mode=mode, stock_policy=stock_policy, permalink=permalink)
     res["published"] = len(seen)
     for s, p in seen.items():
@@ -421,6 +480,19 @@ def _apply(api, site, lang, apply, images, collection, layout, currency, include
         catalogue[str(fm.get("sku") or fm.get("product_id") or s)] = (
             {k: fm[k] for k in ("title", "currency", "status", "permalink", "image", "stock") if k in fm}
             | {"price_cents": int(round(fm["price"] * 100)), "slug": s})
+        if catalog_file and shop:
+            created = int(to_float(p.get("date_creation")))
+            tx = p.get("_taxo") or {}
+            stock_q = int(fm.get("stock", 0)) if "stock" in fm else None
+            catalog.append({"id": str(p["id"]), "name": fm["title"], "slug": s, "sku": fm.get("sku"), "status": "publish", "type": "simple",
+                            "price": f"{fm['price']:.2f}", "regular_price": f"{fm['price']:.2f}", "sale_price": "", "on_sale": False,
+                            "price_xof": fm["price_xof"], "currency": currency, "permalink": fm["permalink"],
+                            "short_description": fm.get("description", ""), "description": to_text(p.get("description")),
+                            "images": imgs, "categories": tx.get("categories", []), "tags": tx.get("tags", []), "sizes": tx.get("sizes", []),
+                            "featured": bool(tx.get("featured")), "stock_status": "outofstock" if fm["status"] == "out_of_stock" else "instock",
+                            "manage_stock": stock_q is not None, "stock_quantity": stock_q,
+                            "date_created": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(created)) if created else "",
+                            "is_new": bool(created and time.time() - created < NEW_DAYS * 86400)})
     for f in to_prune:
         out(f"[{'PRUNE' if apply else 'DRY  '}] {f}")
         res["pruned"].append(str(f))
@@ -440,6 +512,15 @@ def _apply(api, site, lang, apply, images, collection, layout, currency, include
                     adir.rmdir()
                 except OSError:
                     pass
+    if catalog_file and shop:
+        target = inside(site, site / catalog_file)
+        catalog.sort(key=lambda x: x["date_created"], reverse=True)
+        text = "# generated_by: dolibarr-products-to-jekyll (do not edit: rewritten by the daily sync)\n" + json.dumps(catalog, ensure_ascii=False, indent=1) + "\n"
+        if not target.exists() or target.read_text(encoding="utf-8") != text:
+            out(f"[{'WRITE' if apply else 'DRY  '}] {target} ({len(catalog)} products)")
+            res["catalog_file"] = str(target)
+            if apply:
+                atomic_write(target, text)
     if data_file and shop:
         target = site / data_file
         text = json.dumps({"products": dict(sorted(catalogue.items()))}, ensure_ascii=False, indent=1, sort_keys=True) + "\n"
@@ -474,6 +555,7 @@ def main(argv=None) -> int:
     ap.add_argument("--stock-policy", choices=("ignore", "track"), default="ignore", help="shop: track = out_of_stock when Dolibarr stock <= 0 (goods only)")
     ap.add_argument("--permalink", default="/{lang}/products/{slug}/")
     ap.add_argument("--data-file", help="shop: JSON read by the checkout function, relative to --site-dir, e.g. _data/dolibarr_products.json")
+    ap.add_argument("--catalog-file", help="shop: also write the whole published catalog as a Jekyll data file in the WooCommerce shape the Belle theme reads, e.g. _data/products.yml (JSON content, valid YAML)")
     ap.add_argument("--summary-file", help="write a markdown summary (use $GITHUB_STEP_SUMMARY)")
     ap.add_argument("--mark", action="store_true", help="resale: set website_status=listed on live items that have an ad")
     ap.add_argument("--images", action="store_true", help="copy the Dolibarr product photos into assets/products/<slug>/")
@@ -497,7 +579,7 @@ def main(argv=None) -> int:
                  a.collection or cfg["collection"], a.layout or cfg["layout"], a.currency, cfg["include"] if a.include is None else a.include,
                  mode=a.mode, publish_field=a.publish_field, publish_values=a.publish_values.split(",") if a.publish_values else None,
                  stock_policy=a.stock_policy, permalink=a.permalink, data_file=a.data_file, max_prune_ratio=a.max_prune_ratio,
-                 force_prune=a.force_prune, min_products=a.min_products, max_image_px=a.max_image_px)
+                 force_prune=a.force_prune, min_products=a.min_products, max_image_px=a.max_image_px, catalog_file=a.catalog_file)
     except GuardError as e:
         print(f"STOPPED: {e}", file=sys.stderr)
         return e.code
