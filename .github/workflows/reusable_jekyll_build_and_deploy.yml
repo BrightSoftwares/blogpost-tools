@@ -110,7 +110,8 @@ jobs:
       - name: Heal workspace ownership (root-owned files left by a previous docker step)
         continue-on-error: true
         run: |
-          docker run --rm -v "$GITHUB_WORKSPACE":/w alpine:3 chown -R "$(id -u):$(id -g)" /w || true
+          # only touch files that are not already ours (a blanket chown -R on a 40k-file workspace took 45+ min)
+          timeout 300 docker run --rm -v "$GITHUB_WORKSPACE":/w alpine:3 sh -c "find /w ! -uid $(id -u) -exec chown $(id -u):$(id -g) {} +" || true
 
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -282,7 +283,8 @@ jobs:
           # The jekyll-action container runs as root and leaves root-owned .jekyll-cache,
           # _site and vendor/ in the persistent self-hosted workspace; the next run's
           # actions/checkout then fails with EACCES.
-          docker run --rm -v "$GITHUB_WORKSPACE":/w alpine:3 chown -R "$(id -u):$(id -g)" /w || true
+          # only touch files that are not already ours (a blanket chown -R on a 40k-file workspace took 45+ min)
+          timeout 300 docker run --rm -v "$GITHUB_WORKSPACE":/w alpine:3 sh -c "find /w ! -uid $(id -u) -exec chown $(id -u):$(id -g) {} +" || true
 
       - name: Deploy to Netlify
         if: ${{ inputs.deploy_to_netlify }}
