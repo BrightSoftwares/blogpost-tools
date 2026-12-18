@@ -59,6 +59,6 @@ jobs:
             git commit -m "generated and changed files"
             DUPHDR=$(git config --local --get-all http.https://github.com/.extraheader 2>/dev/null | wc -l)
             [ "$DUPHDR" -gt 1 ] && git config --unset-all http.https://github.com/.extraheader
-            git pull --rebase
+            git pull --rebase --no-recurse-submodules
             git push
           fi
