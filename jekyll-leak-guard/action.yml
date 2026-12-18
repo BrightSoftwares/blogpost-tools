@@ -15,21 +15,24 @@ runs:
         SITE_DIR: ${{ inputs.dir }}
       run: |
         set -u
-        [ -d "$SITE_DIR" ] || { echo "leak-guard: $SITE_DIR not found, nothing to check"; exit 0; }
-        found=$(find "$SITE_DIR" -type f \( \
-            -iname '*.csv' -o -iname '*.tsv' -o -iname '*.log' -o -iname '*.sh' -o -iname '*.py' -o -iname '*.gpg' -o -iname '*.pem' -o -iname '*.key' \
+        [ -d "$SITE_DIR" ] || { echo "::error title=Leak guard misconfigured::$SITE_DIR not found, refusing to pass silently"; exit 1; }
+        found=$(cd "$SITE_DIR" && find . -type f \( \
+            -iname '*.md' -o -iname '*.markdown' -o -iname '*.jsonl' -o -iname '*.ods' -o -iname '*.kdbx' -o -iname '*.csv' -o -iname '*.tsv' -o -iname '*.log' -o -iname '*.sh' -o -iname '*.py' -o -iname '*.gpg' -o -iname '*.pem' -o -iname '*.key' \
             -o -iname '*.sql' -o -iname '*.bkp' -o -iname '*.env' -o -iname '.env*' -o -iname 'id_rsa*' -o -iname 'Makefile' -o -iname 'Dockerfile' \
-            -o -iname 'package-lock.json' -o -iname 'Gemfile*' -o -iname '*.secret.json' \
+            -o -iname '*.php' -o -iname '*.bak' -o -iname '*.old' -o -iname '*.orig' -o -iname '*.xlsx' -o -iname '*.xls' -o -iname '*.db' -o -iname '*.sqlite' -o -iname '*.p12' -o -iname '*.pfx' -o -iname '.htpasswd' -o -iname '.npmrc' -o -iname '*.ipynb' -o -iname 'README.md' -o -iname 'SHOP.md' -o -iname 'package-lock.json' -o -iname 'Gemfile*' -o -iname '*.secret.json' \
             -o \( \( -iname '*.json' -o -iname '*.yml' -o -iname '*.yaml' -o -iname '*.txt' -o -iname '*.md' -o -iname '*.toml' -o -iname '*.ini' \) \
-                  -a -iregex '.*\(secret\|decrypt\|credential\|passwd\|customers\|invoice\).*' \) \
+                  -a -iregex '.*\(secret\|decrypt\|credential\|passwd\|customers\|invoice\|orders\|export\).*' \) \
           \) | sort)
         if [ -f .leak-guard-allow ]; then
           while IFS= read -r pat; do
             case "$pat" in ''|'#'*) continue;; esac
-            found=$(printf '%s\n' "$found" | grep -v -F -- "/${pat#/}" || true)
+            found=$(printf '%s\n' "$found" | grep -v -x -F -- "./${pat#/}" || true)
           done < .leak-guard-allow
         fi
         found=$(printf '%s\n' "$found" | sed '/^$/d')
+        # content scan (file names only, never the matched text)
+        leaked=$(grep -rIlE 'sk_live_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|-----BEGIN [A-Z ]*PRIVATE KEY|ghp_[A-Za-z0-9]{30,}|xox[bp]-[A-Za-z0-9-]{20,}' "$SITE_DIR" 2>/dev/null | sort || true)
+        [ -n "$leaked" ] && found=$(printf '%s\n%s\n' "$found" "$leaked" | sed '/^$/d')
         if [ -n "$found" ]; then
           echo "::error title=Private file would be published::leak-guard found files that must not be public in $SITE_DIR"
           printf '%s\n' "$found" | head -50

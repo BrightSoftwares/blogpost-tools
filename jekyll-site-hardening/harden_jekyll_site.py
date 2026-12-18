@@ -28,7 +28,7 @@ KEEP_MD = {'LICENSE', 'LICENSE.txt', 'LICENSE.md', 'CNAME'}
 
 def has_front_matter(path):
     try:
-        with open(path, encoding='utf-8', errors='ignore') as f:
+        with open(path, encoding='utf-8-sig', errors='ignore') as f:
             return f.readline().strip() == '---'
     except OSError:
         return True
@@ -42,7 +42,7 @@ def referenced_elsewhere(repo, name, siblings):
 
 def read_exclude(text):
     """Return (style, items, span). style: block | inline | none."""
-    m = re.search(r'^exclude:[ \t]*\[(.*?)\][ \t]*$', text, re.M | re.S)
+    m = re.search(r'^exclude:[ \t]*\[(.*?)\][ \t]*(?:#.*)?$', text, re.M | re.S)
     if m:
         items = [x.strip().strip('"\'') for x in m.group(1).split(',') if x.strip()]
         return 'inline', items, m.span()
@@ -50,11 +50,13 @@ def read_exclude(text):
     if m:
         items = [re.sub(r'^[ \t]*-[ \t]+', '', l).split(' #')[0].strip().strip('"\'') for l in m.group(1).splitlines() if re.match(r'[ \t]*-[ \t]', l)]
         return 'block', items, m.span()
+    if re.search(r'^[ \t]*exclude[ \t]*:', text, re.M) and not re.search(r'^[ \t]*#[ \t]*exclude', text, re.M | re.I) or re.search(r'^[ \t]+exclude[ \t]*:', text, re.M):
+        sys.exit('ABORT: an exclude: key exists in a form this script cannot parse (indented or unusual). Edit by hand, nothing was changed.')
     return 'none', [], None
 
 
 def write_exclude(text, style, span, items):
-    block = 'exclude:\n' + ''.join(f'  - "{i}"\n' if any(c in i for c in '*?[]') else f'  - {i}\n' for i in items)
+    block = 'exclude:\n' + ''.join(f'  - "{i}"\n' for i in items)
     if style == 'none':
         return text.rstrip('\n') + '\n\n# Files and folders that must NEVER be published (see blogpost-tools/jekyll-site-hardening)\n' + block
     return text[:span[0]] + block + text[span[1]:] if style == 'block' else text[:span[0]] + block.rstrip('\n') + text[span[1]:]
@@ -97,9 +99,9 @@ def main():
                 moves.append(n)
     for d in DENY_DIRS:
         if os.path.isdir(os.path.join(repo, d)):
-            add.append(d)
+            add.append(d + '/')
     final = list(existing)
-    for it in BASE_EXCLUDE + add + (['docs'] if moves or os.path.isdir(os.path.join(repo, 'docs')) else []):
+    for it in BASE_EXCLUDE + add + (['docs/'] if moves or os.path.isdir(os.path.join(repo, 'docs')) else []):
         if it not in final and it.rstrip('/') not in final:
             final.append(it)
     print(f'[{os.path.basename(repo)}] exclude style={style}; +{len(final) - len(existing)} entries; move to docs/: {moves}')
@@ -114,10 +116,13 @@ def main():
             print('  MANUAL: private-looking file in public folder:', f)
     if not a.apply:
         return
+    open(cfg_path, 'w', encoding='utf-8').write(write_exclude(cfg, style, span, final))  # config first: a failed move must never leave docs published
     for n in moves:
         os.makedirs(os.path.join(repo, 'docs'), exist_ok=True)
+        if os.path.exists(os.path.join(repo, 'docs', n)):
+            print('  SKIP move, target exists:', n)
+            continue
         subprocess.run(['git', '-C', repo, 'mv', n, f'docs/{n}'], check=True)
-    open(cfg_path, 'w', encoding='utf-8').write(write_exclude(cfg, style, span, final))
     gi = os.path.join(repo, '.gitignore')
     cur = open(gi).read() if os.path.exists(gi) else ''
     miss = [x for x in ['*.secret.json', '.env', '.env.*'] if x not in cur.split('\n')]
