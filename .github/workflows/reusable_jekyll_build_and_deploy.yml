@@ -107,6 +107,11 @@ jobs:
   build-and-deploy:
     runs-on: ${{ inputs.runs_on }}
     steps:
+      - name: Heal workspace ownership (root-owned files left by a previous docker step)
+        continue-on-error: true
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE":/w alpine:3 chown -R "$(id -u):$(id -g)" /w || true
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -264,6 +269,15 @@ jobs:
           pre_build_commands: "git config --global --add safe.directory '*'; ${{ inputs.pre_build_commands }}"
           algolia_api_key: ${{ secrets.algolia_api_key }}
           build_only: ${{ inputs.target_branch == '' }}
+
+      - name: Give the workspace back to the runner user
+        if: ${{ always() }}
+        continue-on-error: true
+        run: |
+          # The jekyll-action container runs as root and leaves root-owned .jekyll-cache,
+          # _site and vendor/ in the persistent self-hosted workspace; the next run's
+          # actions/checkout then fails with EACCES.
+          docker run --rm -v "$GITHUB_WORKSPACE":/w alpine:3 chown -R "$(id -u):$(id -g)" /w || true
 
       - name: Deploy to Netlify
         if: ${{ inputs.deploy_to_netlify }}
