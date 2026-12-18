@@ -1,0 +1,39 @@
+name: Jekyll leak guard
+description: >
+  Fails the build when the generated site (default _site) contains files that must never be public
+  (CSV, logs, scripts, GPG/keys, env files, SQL dumps, secret/credential/customer/order data files).
+  Allow a legitimate file by listing a glob in .leak-guard-allow at the repository root (one per line).
+inputs:
+  dir:
+    description: Built site directory
+    default: _site
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        SITE_DIR: ${{ inputs.dir }}
+      run: |
+        set -u
+        [ -d "$SITE_DIR" ] || { echo "leak-guard: $SITE_DIR not found, nothing to check"; exit 0; }
+        found=$(find "$SITE_DIR" -type f \( \
+            -iname '*.csv' -o -iname '*.tsv' -o -iname '*.log' -o -iname '*.sh' -o -iname '*.py' -o -iname '*.gpg' -o -iname '*.pem' -o -iname '*.key' \
+            -o -iname '*.sql' -o -iname '*.bkp' -o -iname '*.env' -o -iname '.env*' -o -iname 'id_rsa*' -o -iname 'Makefile' -o -iname 'Dockerfile' \
+            -o -iname 'package-lock.json' -o -iname 'Gemfile*' -o -iname '*.secret.json' \
+            -o \( \( -iname '*.json' -o -iname '*.yml' -o -iname '*.yaml' -o -iname '*.txt' -o -iname '*.md' -o -iname '*.toml' -o -iname '*.ini' \) \
+                  -a -iregex '.*\(secret\|decrypt\|credential\|passwd\|customers\|invoice\).*' \) \
+          \) | sort)
+        if [ -f .leak-guard-allow ]; then
+          while IFS= read -r pat; do
+            case "$pat" in ''|'#'*) continue;; esac
+            found=$(printf '%s\n' "$found" | grep -v -F -- "/${pat#/}" || true)
+          done < .leak-guard-allow
+        fi
+        found=$(printf '%s\n' "$found" | sed '/^$/d')
+        if [ -n "$found" ]; then
+          echo "::error title=Private file would be published::leak-guard found files that must not be public in $SITE_DIR"
+          printf '%s\n' "$found" | head -50
+          echo "Fix: add them to 'exclude:' in _config.yml (or move them under docs/ and exclude docs/). Legit exception: list the path in .leak-guard-allow."
+          exit 1
+        fi
+        echo "leak-guard: OK, no private file in $SITE_DIR"

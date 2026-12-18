@@ -270,6 +270,11 @@ jobs:
           algolia_api_key: ${{ secrets.algolia_api_key }}
           build_only: ${{ inputs.target_branch == '' }}
 
+      - name: Leak guard (no private file may be published)
+        uses: BrightSoftwares/blogpost-tools/jekyll-leak-guard@main
+        with:
+          dir: ${{ inputs.build_dir }}
+
       - name: Give the workspace back to the runner user
         if: ${{ always() }}
         continue-on-error: true

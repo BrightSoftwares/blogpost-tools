@@ -93,6 +93,11 @@ jobs:
         run: |
           bundle exec jekyll build --destination ${{ inputs.build-destination }}
 
+      - name: Leak guard (no private file may be published)
+        uses: BrightSoftwares/blogpost-tools/jekyll-leak-guard@main
+        with:
+          dir: ${{ inputs.build-destination }}
+
       - name: Run Algolia indexing
         if: ${{ inputs.enable-algolia }}
         env:
