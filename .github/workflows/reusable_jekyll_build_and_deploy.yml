@@ -231,6 +231,12 @@ jobs:
             echo "netlify_functions_folder_exists=false" >> $GITHUB_OUTPUT
           fi
 
+      - name: Set up Node (some self-hosted runners have no npm)
+        if: steps.check_netlify_functions_folder.outputs.netlify_functions_folder_exists == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
       - name: Install netlify function dependencies
         if: steps.check_netlify_functions_folder.outputs.netlify_functions_folder_exists == 'true'
         run: |
