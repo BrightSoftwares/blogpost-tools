@@ -23,7 +23,7 @@ KEEP_JSON = {'manifest.json', 'search.json', 'feed.json', 'composer.json', 'prod
 DENY_DIRS = ['migration', 'migrated_cloudinary_data', 'exported_woocommerce_data', 'commerce_layer_import', 'build', 'tests', 'test',
              'bin', 'scripts', 'blog-management', 'netlify', '.obsidian']
 BASE_EXCLUDE = ['.sass-cache/', '.jekyll-cache/', 'gemfiles/', 'Gemfile', 'Gemfile.lock', 'node_modules/', 'vendor/']
-KEEP_MD = {'LICENSE', 'LICENSE.txt', 'LICENSE.md', 'CNAME'}
+KEEP_MD = {'CLAUDE.md', 'LICENSE', 'LICENSE.txt', 'LICENSE.md', 'CNAME'}
 
 
 def has_front_matter(path):
