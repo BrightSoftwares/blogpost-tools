@@ -18,6 +18,11 @@ on:
       debug:
         type: boolean
         default: false
+      platforms:
+        description: Comma-separated buildx platforms
+        type: string
+        required: false
+        default: linux/amd64,linux/arm64
     secrets:
       registry_username:
         required: true
@@ -82,7 +87,7 @@ jobs:
         uses: docker/build-push-action@ad44023a93711e3deb337508980b4b5e9bcdc5dc
         with:
           context: "./${{ inputs.subfolder_name }}"
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ inputs.platforms || 'linux/amd64,linux/arm64' }}
           file: ./${{ inputs.subfolder_name }}//${{ inputs.dockerfile_name }}
           push: true
           tags: ${{ steps.metaapi.outputs.tags }}
