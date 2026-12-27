@@ -47,12 +47,12 @@ def parse_product_frontmatter(file_path: Path) -> Dict[str, str]:
 
 def extract_price_from_string(price_str: str) -> Tuple[int, str]:
     """Extract numeric price and currency from string like '$29' or '€39'."""
-    # Remove spaces and extract number
-    price_match = re.search(r'[\$€]?(\d+)', price_str)
+    # Remove spaces and extract number (keep a trailing .xx / ,xx fraction, e.g. resale half-euro prices)
+    price_match = re.search(r'[\$€]?(\d+(?:[.,]\d{1,2})?)', price_str)
     if not price_match:
         raise ValueError(f"Could not extract price from: {price_str}")
 
-    amount = int(price_match.group(1))
+    amount = float(price_match.group(1).replace(',', '.'))
 
     # Detect currency
     if '€' in price_str:
@@ -61,17 +61,26 @@ def extract_price_from_string(price_str: str) -> Tuple[int, str]:
         currency = 'usd'
 
     # Convert to cents
-    amount_cents = amount * 100
+    amount_cents = round(amount * 100)
 
     return amount_cents, currency
 
 
-def create_stripe_product(title: str, description: str, price_str: str,
+def extract_price(data: Dict[str, str]) -> Tuple[int, str]:
+    """Numeric `price:` + a `currency:` field (dolibarr-products-to-jekyll shop mode, e.g. price: 24.0,
+    currency: EUR) is used directly; a string price like '$29' or '€39' (the original digital-product
+    sites) falls back to extract_price_from_string. Never guesses a currency the file doesn't state."""
+    price_raw = data.get('price', '')
+    currency_field = (data.get('currency') or '').strip().lower()
+    if currency_field and re.fullmatch(r'-?\d+(?:\.\d+)?', price_raw or ''):
+        return round(float(price_raw) * 100), currency_field
+    return extract_price_from_string(price_raw or '$0')
+
+
+def create_stripe_product(title: str, description: str, amount_cents: int, currency: str,
                           stripe_key: str, lang: str) -> Tuple[str, str]:
     """Create product in Stripe and return product_id and price_id."""
     stripe.api_key = stripe_key
-
-    amount_cents, currency = extract_price_from_string(price_str)
 
     # Create product
     product = stripe.Product.create(
@@ -90,7 +99,7 @@ def create_stripe_product(title: str, description: str, price_str: str,
         currency=currency,
     )
 
-    print(f"✅ Created: {title} ({lang.upper()}) - {price_str} - Price ID: {price.id}")
+    print(f"✅ Created: {title} ({lang.upper()}) - {amount_cents / 100:.2f} {currency.upper()} - Price ID: {price.id}")
 
     return product.id, price.id
 
@@ -158,8 +167,14 @@ def sync_products(products_dir: Path, stripe_key: str, dry_run: bool = False) ->
         else:
             description = title
 
+        try:
+            amount_cents, currency = extract_price(data)
+        except ValueError as e:
+            print(f"   ⚠️  Skipped: {e}")
+            continue
+
         if dry_run:
-            print(f"   Would create: {title} ({lang}) - {price}")
+            print(f"   Would create: {title} ({lang}) - {amount_cents / 100:.2f} {currency.upper()}")
             continue
 
         try:
@@ -167,7 +182,8 @@ def sync_products(products_dir: Path, stripe_key: str, dry_run: bool = False) ->
             product_id, price_id = create_stripe_product(
                 title=title,
                 description=description,
-                price_str=price,
+                amount_cents=amount_cents,
+                currency=currency,
                 stripe_key=stripe_key,
                 lang=lang
             )

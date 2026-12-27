@@ -242,7 +242,8 @@ def to_float(v, default=0.0) -> float:
 
 
 def front_matter(p: dict, lang: str, images: list[str], layout: str, currency: str, mode: str = "resale", stock_policy: str = "ignore",
-                 permalink: str = "/{lang}/products/{slug}/") -> dict:
+                 permalink: str = "/{lang}/products/{slug}/", stripe_site_slug: str | None = None,
+                 existing_stripe_price_id: str | None = None) -> dict:
     s = page_slug(p)
     price = opt(p, "website_price") or p.get("price_ttc") or p.get("price") or 0
     fm = {"layout": layout, "lang": lang, "title": re.sub(r"\s*[-·]\s*R\d+\s*$", "", p.get("label") or s, flags=re.I),
@@ -261,6 +262,10 @@ def front_matter(p: dict, lang: str, images: list[str], layout: str, currency: s
         goods = str(p.get("type", "0")) == "0"
         stock = int(to_float(p.get("stock_reel")))
         fm["sku"] = p.get("ref")
+        if existing_stripe_price_id:                                    # a real id from a previous Stripe sync: never regress it to a placeholder
+            fm["stripe_price_id"] = existing_stripe_price_id
+        elif stripe_site_slug:                                          # placeholder until the Stripe sync workflow writes the real price_id
+            fm["stripe_price_id"] = f"price_PLACEHOLDER_{stripe_site_slug}_{fm['sku']}_{lang}"
         fm["status"] = "out_of_stock" if (stock_policy == "track" and goods and stock <= 0) else "available"
         if stock_policy == "track" and goods:
             fm["stock"] = max(stock, 0)
@@ -333,7 +338,7 @@ def atomic_write(path: Path, text: str | bytes) -> None:
 def sync(api, site: Path, lang: str, apply: bool, images: bool, prune: bool, mark: bool, collection: str, layout: str, currency: str,
          include: str, out=print, *, mode: str = "resale", publish_field: str | None = None, publish_values=None, stock_policy: str = "ignore",
          permalink: str = "/{lang}/products/{slug}/", data_file: str | None = None, max_prune_ratio: float = 0.3, force_prune: bool = False,
-         min_products: int = 0, max_image_px: int = 0, catalog_file: str | None = None) -> dict:
+         min_products: int = 0, max_image_px: int = 0, catalog_file: str | None = None, stripe_site_slug: str | None = None) -> dict:
     cfg = MODES[mode]
     if catalog_file:
         if mode != "shop":
@@ -419,7 +424,7 @@ def sync(api, site: Path, lang: str, apply: bool, images: bool, prune: bool, mar
     # ---- apply phase (anything failing from here on leaves a partial but idempotent state: re-run to finish) ----
     try:
         _apply(api, site, lang, apply, images, collection, layout, currency, include, out, mode, shop, publish_field, stock_policy, permalink,
-               data_file, max_image_px, to_mark, seen, coll, to_prune, res, docs, catalog_file)
+               data_file, max_image_px, to_mark, seen, coll, to_prune, res, docs, catalog_file, stripe_site_slug)
     except (GuardError, ApplyError):
         raise
     except Exception as e:
@@ -428,7 +433,7 @@ def sync(api, site: Path, lang: str, apply: bool, images: bool, prune: bool, mar
 
 
 def _apply(api, site, lang, apply, images, collection, layout, currency, include, out, mode, shop, publish_field, stock_policy, permalink,
-           data_file, max_image_px, to_mark, seen, coll, to_prune, res, docs, catalog_file=None):
+           data_file, max_image_px, to_mark, seen, coll, to_prune, res, docs, catalog_file=None, stripe_site_slug=None):
     for p in to_mark:
         out(f"[{'MARK ' if apply else 'DRY  '}] {opt(p, 'public_ref')} website_status=listed")
         if apply:
@@ -436,7 +441,7 @@ def _apply(api, site, lang, apply, images, collection, layout, currency, include
             p.setdefault("array_options", {})["options_website_status"] = "listed"
     catalogue: dict[str, dict] = {}
     catalog: list[dict] = []
-    kw = dict(mode=mode, stock_policy=stock_policy, permalink=permalink)
+    kw = dict(mode=mode, stock_policy=stock_policy, permalink=permalink, stripe_site_slug=stripe_site_slug)
     res["published"] = len(seen)
     for s, p in seen.items():
         imgs: list[str] = []
@@ -479,8 +484,15 @@ def _apply(api, site, lang, apply, images, collection, layout, currency, include
                     changed = True
             if apply and changed and shop:                              # resale keeps its historical layout: photos only, no manifest
                 atomic_write(manifest_path, json.dumps(manifest, sort_keys=True, indent=1) + "\n")
-        text = render(p, lang, imgs, layout, currency, include, **kw)
         path = coll / f"{s}.md"
+        if shop and kw.get("stripe_site_slug"):                        # never clobber a real Stripe price_id back to a placeholder on re-run
+            kw.pop("existing_stripe_price_id", None)
+            if path.exists():
+                old_text = path.read_text(encoding="utf-8", errors="ignore")
+                m = re.search(r'^stripe_price_id:\s*"?(price_[^"\n]*)"?\s*$', old_text, re.M)
+                if m and "PLACEHOLDER" not in m.group(1):
+                    kw["existing_stripe_price_id"] = m.group(1)
+        text = render(p, lang, imgs, layout, currency, include, **kw)
         if not path.exists() or path.read_text(encoding="utf-8") != text:
             out(f"[{'WRITE' if apply else 'DRY  '}] {path} ({opt(p, publish_field)}, {opt(p, 'public_ref') or p.get('ref')})")
             res["written"].append(str(path))
@@ -488,7 +500,7 @@ def _apply(api, site, lang, apply, images, collection, layout, currency, include
                 atomic_write(path, text)
         fm = front_matter(p, lang, imgs, layout, currency, **kw)
         catalogue[str(fm.get("sku") or fm.get("product_id") or s)] = (
-            {k: fm[k] for k in ("title", "currency", "status", "permalink", "image", "stock") if k in fm}
+            {k: fm[k] for k in ("title", "currency", "status", "permalink", "image", "stock", "stripe_price_id") if k in fm}
             | {"price_cents": int(round(fm["price"] * 100)), "slug": s})
         if catalog_file and shop:
             created = int(to_float(p.get("date_creation")))
@@ -570,6 +582,7 @@ def main(argv=None) -> int:
     ap.add_argument("--permalink", default="/{lang}/products/{slug}/")
     ap.add_argument("--data-file", help="shop: JSON read by the checkout function, relative to --site-dir, e.g. _data/dolibarr_products.json")
     ap.add_argument("--catalog-file", help="shop: also write the whole published catalog as a Jekyll data file in the WooCommerce shape the Belle theme reads, e.g. _data/products.yml (JSON content, valid YAML)")
+    ap.add_argument("--stripe-site-slug", help="shop: site tag for the stripe_price_id placeholder (price_PLACEHOLDER_<slug>_<sku>_<lang>), e.g. 'eaglestechs'; omit to skip writing a placeholder")
     ap.add_argument("--summary-file", help="write a markdown summary (use $GITHUB_STEP_SUMMARY)")
     ap.add_argument("--mark", action="store_true", help="resale: set website_status=listed on live items that have an ad")
     ap.add_argument("--images", action="store_true", help="copy the Dolibarr product photos into assets/products/<slug>/")
@@ -593,7 +606,8 @@ def main(argv=None) -> int:
                  a.collection or cfg["collection"], a.layout or cfg["layout"], a.currency, cfg["include"] if a.include is None else a.include,
                  mode=a.mode, publish_field=a.publish_field, publish_values=a.publish_values.split(",") if a.publish_values else None,
                  stock_policy=a.stock_policy, permalink=a.permalink, data_file=a.data_file, max_prune_ratio=a.max_prune_ratio,
-                 force_prune=a.force_prune, min_products=a.min_products, max_image_px=a.max_image_px, catalog_file=a.catalog_file)
+                 force_prune=a.force_prune, min_products=a.min_products, max_image_px=a.max_image_px, catalog_file=a.catalog_file,
+                 stripe_site_slug=a.stripe_site_slug)
     except GuardError as e:
         print(f"STOPPED: {e}", file=sys.stderr)
         return e.code
