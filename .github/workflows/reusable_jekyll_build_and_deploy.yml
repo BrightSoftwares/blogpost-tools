@@ -110,8 +110,12 @@ jobs:
       - name: Heal workspace ownership (root-owned files left by a previous docker step)
         continue-on-error: true
         run: |
-          # only touch files that are not already ours (a blanket chown -R on a 40k-file workspace took 45+ min)
-          timeout 300 docker run --rm -v "$GITHUB_WORKSPACE":/w alpine:3 sh -c "find /w ! -uid $(id -u) -exec chown $(id -u):$(id -g) {} +" || true
+          # only touch files that are not already ours (a blanket chown -R on a 40k-file workspace took 45+ min).
+          # alpine's find is BusyBox: it has no -uid (numeric) predicate, only -user NAME/ID (confirmed from its
+          # own --help). Using -uid silently failed with "find: unrecognized: -uid" every time, so this step never
+          # actually healed anything (continue-on-error masked it) and a later step's own cleanup/checkout could
+          # hit a leftover root-owned file and fail for real (seen 2026-12-28, two builds in a row).
+          timeout 300 docker run --rm -v "$GITHUB_WORKSPACE":/w alpine:3 sh -c "find /w ! -user $(id -u) -exec chown $(id -u):$(id -g) {} +" || true
 
       - name: Checkout repository
         uses: actions/checkout@v4
