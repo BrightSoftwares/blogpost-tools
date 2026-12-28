@@ -124,12 +124,14 @@ def update_product_file(file_path: Path, new_price_id: str) -> None:
 
 def update_data_file(data_file: Path, sku: str, new_price_id: str) -> None:
     """Patch one product's stripe_price_id inside the checkout function's JSON catalog
-    (e.g. _data/dolibarr_products.json), keyed by sku. This file is a separate, hand-maintained
-    snapshot the Netlify checkout function reads at runtime (never re-derived from the product
-    markdown at build time) - without this, the function keeps serving the placeholder price ID
-    forever and every checkout attempt fails with "no items with a real Stripe price yet", even
-    after the markdown files themselves have the real price. Only the matching sku's entry is
-    touched; every other product's entry (including ones this sync run skipped) is left as-is."""
+    (e.g. _data/dolibarr_products.json), keyed by sku. dolibarr_products_to_jekyll.py (shop mode)
+    is this file's real generator and already copies forward any real price_id on every run - this
+    function exists so the Stripe sync alone (with no Dolibarr access, see reusable_stripe-sync.yml)
+    can keep the catalog in step too, for a site where the Dolibarr-side regeneration hasn't run
+    since the last sync. Only the matching sku's entry is touched; every other product's entry
+    (including ones this sync run skipped) is left as-is. Written via a temp file + os.replace so a
+    failure mid-write can never leave the checkout function's own require() reading a truncated or
+    empty catalog."""
     if not data_file.exists():
         print(f"   ⚠️  --data-file {data_file} not found, skipping checkout data update for {sku}")
         return
@@ -140,9 +142,11 @@ def update_data_file(data_file: Path, sku: str, new_price_id: str) -> None:
         print(f"   ⚠️  sku {sku} not present in {data_file}, skipping checkout data update")
         return
     products[sku]['stripe_price_id'] = new_price_id
-    with open(data_file, 'w', encoding='utf-8') as f:
+    tmp_path = data_file.with_suffix(data_file.suffix + '.tmp')
+    with open(tmp_path, 'w', encoding='utf-8') as f:
         json.dump({'products': dict(sorted(products.items()))}, f, ensure_ascii=False, indent=1, sort_keys=True)
         f.write('\n')
+    os.replace(tmp_path, data_file)
     print(f"   Updated checkout data: {data_file.name} [{sku}]")
 
 
@@ -154,7 +158,8 @@ def sync_products(products_dir: Path, stripe_key: str, dry_run: bool = False, da
     product_files = list(products_dir.glob('**/*.md'))
 
     print(f"\nFound {len(product_files)} product files")
-    print(f"Stripe API Key: {stripe_key[:20]}...")
+    key_mode = 'LIVE' if stripe_key.startswith('sk_live_') else 'TEST' if stripe_key.startswith('sk_test_') else 'UNKNOWN'
+    print(f"Stripe API Key mode: {key_mode}")  # never print any part of the key itself - a prefix is not masked by GitHub's log redaction
 
     if dry_run:
         print("\n⚠️  DRY RUN MODE - No changes will be made to Stripe\n")

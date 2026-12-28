@@ -3,9 +3,16 @@ this fix, which is why every eagles-techs.com checkout failed even after the Str
 import json
 import sys
 import tempfile
+import types
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+try:
+    import stripe  # noqa: F401
+except ImportError:
+    # stripe_product_sync.py hard-exits on import if the stripe package is missing; stub it so
+    # this file's own tests (which never call anything stripe-side) can still run in a bare CI.
+    sys.modules['stripe'] = types.ModuleType('stripe')
 from stripe_product_sync import update_data_file  # noqa: E402
 
 
