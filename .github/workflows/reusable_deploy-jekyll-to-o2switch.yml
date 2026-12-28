@@ -152,6 +152,7 @@ jobs:
     steps:
       - name: Heal workspace ownership (root-owned files left by docker steps of earlier runs)
         uses: BrightSoftwares/blogpost-tools/heal-workspace@main
+        continue-on-error: true
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -327,3 +328,7 @@ jobs:
           fi
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "Deployed from \`${{ github.ref_name }}\` @ \`${{ github.sha }}\`" >> $GITHUB_STEP_SUMMARY
+      - name: Give the workspace back to the runner user (root-owned files left by docker steps)
+        if: ${{ always() }}
+        uses: BrightSoftwares/blogpost-tools/heal-workspace@main
+        continue-on-error: true

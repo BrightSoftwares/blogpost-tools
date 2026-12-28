@@ -11,6 +11,9 @@ jobs:
   build-and-publish-monicahq-docker:
     runs-on: "${{ vars.RUNNER_LABEL || 'self-hosted' }}"
     steps:
+      - name: Heal workspace ownership (root-owned files left by docker steps of earlier runs)
+        uses: BrightSoftwares/blogpost-tools/heal-workspace@main
+        continue-on-error: true
       - uses: actions/checkout@v3
 
   docker:

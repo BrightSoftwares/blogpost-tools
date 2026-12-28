@@ -196,6 +196,9 @@ jobs:
       service_name: ${{ steps.result.outputs.service_name }}
 
     steps:
+      - name: Heal workspace ownership (root-owned files left by docker steps of earlier runs)
+        uses: BrightSoftwares/blogpost-tools/heal-workspace@main
+        continue-on-error: true
       - name: Checkout Repository
         uses: actions/checkout@v4
 

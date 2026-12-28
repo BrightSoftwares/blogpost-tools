@@ -15,6 +15,9 @@ jobs:
     runs-on: "${{ vars.RUNNER_LABEL || 'self-hosted' }}"
     #runs-on: self-hosted
     steps:
+      - name: Heal workspace ownership (root-owned files left by docker steps of earlier runs)
+        uses: BrightSoftwares/blogpost-tools/heal-workspace@main
+        continue-on-error: true
       - name: Check out the repo
         uses: actions/checkout@v3
       

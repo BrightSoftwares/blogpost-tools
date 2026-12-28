@@ -44,6 +44,9 @@ jobs:
     if: ${{ inputs.setup_mautic }}
     runs-on: "${{ vars.RUNNER_LABEL || 'self-hosted' }}"
     steps:
+      - name: Heal workspace ownership (root-owned files left by docker steps of earlier runs)
+        uses: BrightSoftwares/blogpost-tools/heal-workspace@main
+        continue-on-error: true
       - name: Checkout Repository
         uses: actions/checkout@v4
 
@@ -227,6 +230,9 @@ jobs:
     if: ${{ inputs.setup_matomo }}
     runs-on: "${{ vars.RUNNER_LABEL || 'self-hosted' }}"
     steps:
+      - name: Heal workspace ownership (root-owned files left by docker steps of earlier runs)
+        uses: BrightSoftwares/blogpost-tools/heal-workspace@main
+        continue-on-error: true
       - name: Checkout Repository
         uses: actions/checkout@v4
 

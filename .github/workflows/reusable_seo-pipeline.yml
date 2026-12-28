@@ -163,6 +163,7 @@ jobs:
       # -----------------------------------------------------------------
       - name: Heal workspace ownership (root-owned files left by docker steps of earlier runs)
         uses: BrightSoftwares/blogpost-tools/heal-workspace@main
+        continue-on-error: true
       - uses: actions/checkout@v7
         with:
           submodules: false
@@ -808,3 +809,7 @@ jobs:
         run: |
           echo "::error::Unified SEO report found ${{ steps.build_report.outputs.total_critical }} critical issue(s) this run (site: ${{ inputs.site_url }})."
           exit 1
+      - name: Give the workspace back to the runner user (root-owned files left by docker steps)
+        if: ${{ always() }}
+        uses: BrightSoftwares/blogpost-tools/heal-workspace@main
+        continue-on-error: true

@@ -29,6 +29,7 @@ jobs:
     steps:
       - name: Heal workspace ownership (root-owned files left by docker steps of earlier runs)
         uses: BrightSoftwares/blogpost-tools/heal-workspace@main
+        continue-on-error: true
       - name: Checkout calling repository
         uses: actions/checkout@v7
 
