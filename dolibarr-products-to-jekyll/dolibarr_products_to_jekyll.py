@@ -496,6 +496,13 @@ def _apply(api, site, lang, apply, images, collection, layout, currency, include
                 m = re.search(r'^stripe_price_id:\s*"?(price_[^"\n]*)"?\s*$', old_text, re.M)
                 if m and "PLACEHOLDER" not in m.group(1):
                     kw["existing_stripe_price_id"] = m.group(1)
+        if shop:
+            kw["alt_lang_url"] = alt_lang_url                           # reset every iteration first - a value picked up for one product
+            if not alt_lang_url and path.exists():                     # below must never leak into the next one's kw dict
+                old_text = path.read_text(encoding="utf-8", errors="ignore")  # a caller that forgot --alt-lang-url on a re-run must not
+                m = re.search(r'^alt_lang_url:\s*"?([^"\n]*)"?\s*$', old_text, re.M)  # silently wipe the fallback an earlier run set
+                if m:
+                    kw["alt_lang_url"] = m.group(1)
         text = render(p, lang, imgs, layout, currency, include, **kw)
         if not path.exists() or path.read_text(encoding="utf-8") != text:
             out(f"[{'WRITE' if apply else 'DRY  '}] {path} ({opt(p, publish_field)}, {opt(p, 'public_ref') or p.get('ref')})")

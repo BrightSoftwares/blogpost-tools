@@ -32,6 +32,7 @@ python3 dolibarr_products_to_jekyll.py --site-dir ../my-site --mode shop --lang 
 - Photos: copied to `assets/products/<slug>/`, re-downloaded only when Dolibarr's size/date changed (shop mode keeps a `.sync.json` manifest), `--max-image-px` shrinks them (needs Pillow, optional).
 - Data file (`--data-file`, shop): `{"products": {SKU: {price_cents, currency, status, stock?, slug, title, permalink, image?}}}`. The checkout function must read the price from it, never from the browser.
 - `--stock-policy track` marks goods with Dolibarr stock <= 0 as `out_of_stock` (default `ignore`: most small shops do not keep Dolibarr stock).
+- `--alt-lang-url` (shop): writes `alt_lang_url` into each page's front matter for sites whose language switcher reads it (e.g. a shared `page.alt_lang_url | default: <naive swap>` pattern) - useful since single-language shop products have no real translated twin. Preserved across a later run that omits the flag, the same way a real `stripe_price_id` is never regressed to a placeholder.
 - Adapted from `infra-automation/services/resale-photos/tools/resale/website_sync.py`. Never put the site address in a marketplace ad.
 - Tests: `python3 -m pytest dolibarr-products-to-jekyll`.
 

@@ -127,6 +127,37 @@ def test_shop_page_has_sku_price_and_no_include(tmp_path):
     assert "buy_links" not in t and 'layout: "shop-product"' in t
 
 
+def test_shop_alt_lang_url_is_written_when_passed(tmp_path):
+    shop(tmp_path, [shop_prod(1, "Robe rouge")], alt_lang_url="/en/shop/")
+    t = next((tmp_path / "_products/dolibarr/fr").glob("*.md")).read_text()
+    assert 'alt_lang_url: "/en/shop/"' in t
+
+
+def test_shop_alt_lang_url_absent_when_not_passed(tmp_path):
+    shop(tmp_path, [shop_prod(1, "Robe rouge")])
+    t = next((tmp_path / "_products/dolibarr/fr").glob("*.md")).read_text()
+    assert "alt_lang_url" not in t
+
+
+def test_shop_alt_lang_url_survives_a_regeneration_that_forgets_the_flag(tmp_path):
+    # a caller that omits --alt-lang-url on a later run must not silently wipe out
+    # the language-switcher fallback an earlier run set (same pattern as stripe_price_id)
+    shop(tmp_path, [shop_prod(1, "Robe rouge")], alt_lang_url="/en/shop/")
+    shop(tmp_path, [shop_prod(1, "Robe rouge")])
+    t = next((tmp_path / "_products/dolibarr/fr").glob("*.md")).read_text()
+    assert 'alt_lang_url: "/en/shop/"' in t
+
+
+def test_shop_alt_lang_url_does_not_leak_between_products_in_one_run(tmp_path):
+    # product 1 has a pre-existing alt_lang_url on disk, product 2 does not and the
+    # flag is omitted this run: product 2 must not pick up product 1's leftover value
+    shop(tmp_path, [shop_prod(1, "Robe rouge")], alt_lang_url="/en/shop/")
+    shop(tmp_path, [shop_prod(1, "Robe rouge"), shop_prod(2, "Robe bleue")])
+    files = {p.name: p.read_text() for p in (tmp_path / "_products/dolibarr/fr").glob("*.md")}
+    assert 'alt_lang_url: "/en/shop/"' in files["mbf-001-robe-rouge.md"]
+    assert "alt_lang_url" not in files["mbf-002-robe-bleue.md"]
+
+
 def test_shop_stock_policy(tmp_path):
     shop(tmp_path, [shop_prod(1, "Robe", stock_reel="0")], stock_policy="track")
     assert 'status: "out_of_stock"' in next((tmp_path / "_products/dolibarr/fr").glob("*.md")).read_text()
