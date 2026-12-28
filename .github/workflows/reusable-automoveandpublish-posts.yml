@@ -186,6 +186,9 @@ jobs:
     #runs-on: ubuntu-latest
     #runs-on: ${{ (github.event.inputs.force_run_on_github == 'true' && 'ubuntu-latest') || needs.check-runner.outputs.runner-label }}
     steps:
+      - name: Heal workspace ownership (root-owned files left by docker steps of earlier runs)
+        uses: BrightSoftwares/blogpost-tools/heal-workspace@main
+        continue-on-error: true
       - uses: actions/checkout@v2
       ## (1) Find blog post ideas
       # rss, keywords, yt_finder
@@ -355,3 +358,7 @@ jobs:
             git pull --rebase
             git push
           fi
+      - name: Give the workspace back to the runner user (root-owned files left by docker steps)
+        if: ${{ always() }}
+        uses: BrightSoftwares/blogpost-tools/heal-workspace@main
+        continue-on-error: true

@@ -91,6 +91,9 @@ jobs:
     outputs:
       changed: ${{ steps.commit.outputs.changed }}
     steps:
+      - name: Heal workspace ownership (root-owned files left by docker steps of earlier runs)
+        uses: BrightSoftwares/blogpost-tools/heal-workspace@main
+        continue-on-error: true
       - name: Check the secrets exist
         env:
           URL: ${{ secrets.DOLIBARR_URL }}

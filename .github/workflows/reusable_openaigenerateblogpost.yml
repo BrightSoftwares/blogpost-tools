@@ -128,6 +128,9 @@ jobs:
     timeout-minutes: 45
 
     steps:
+      - name: Heal workspace ownership (root-owned files left by docker steps of earlier runs)
+        uses: BrightSoftwares/blogpost-tools/heal-workspace@main
+        continue-on-error: true
       - uses: actions/checkout@v4
 
       - name: Upload post title as post ideas - channel ${{ inputs.upload2spreadsheet4postidea_channel }}
@@ -223,3 +226,7 @@ jobs:
             git pull --rebase
             git push
           fi
+      - name: Give the workspace back to the runner user (root-owned files left by docker steps)
+        if: ${{ always() }}
+        uses: BrightSoftwares/blogpost-tools/heal-workspace@main
+        continue-on-error: true

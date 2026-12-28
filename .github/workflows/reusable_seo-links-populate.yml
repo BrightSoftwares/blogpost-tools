@@ -89,6 +89,9 @@ jobs:
       cancel-in-progress: true
 
     steps:
+      - name: Heal workspace ownership (root-owned files left by docker steps of earlier runs)
+        uses: BrightSoftwares/blogpost-tools/heal-workspace@main
+        continue-on-error: true
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.ref }}

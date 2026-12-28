@@ -107,15 +107,9 @@ jobs:
   build-and-deploy:
     runs-on: ${{ inputs.runs_on }}
     steps:
-      - name: Heal workspace ownership (root-owned files left by a previous docker step)
+      - name: Heal workspace ownership (root-owned files left by docker steps of earlier runs)
+        uses: BrightSoftwares/blogpost-tools/heal-workspace@main
         continue-on-error: true
-        run: |
-          # only touch files that are not already ours (a blanket chown -R on a 40k-file workspace took 45+ min).
-          # alpine's find is BusyBox: it has no -uid (numeric) predicate, only -user NAME/ID (confirmed from its
-          # own --help). Using -uid silently failed with "find: unrecognized: -uid" every time, so this step never
-          # actually healed anything (continue-on-error masked it) and a later step's own cleanup/checkout could
-          # hit a leftover root-owned file and fail for real (seen 2026-12-28, two builds in a row).
-          timeout 300 docker run --rm -v "$GITHUB_WORKSPACE":/w alpine:3 sh -c "find /w ! -user $(id -u) -exec chown $(id -u):$(id -g) {} +" || true
 
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -282,16 +276,8 @@ jobs:
 
       - name: Give the workspace back to the runner user
         if: ${{ always() }}
+        uses: BrightSoftwares/blogpost-tools/heal-workspace@main
         continue-on-error: true
-        run: |
-          # The jekyll-action container runs as root and leaves root-owned .jekyll-cache,
-          # _site and vendor/ in the persistent self-hosted workspace; the next run's
-          # actions/checkout then fails with EACCES.
-          # only touch files that are not already ours (a blanket chown -R on a 40k-file workspace took 45+ min)
-          # alpine's find is BusyBox: it has no -uid (numeric) predicate, only -user NAME/ID (same bug as the
-          # "Heal workspace ownership" step above - this one was missed in that fix and failed silently every run,
-          # continue-on-error + `|| true` masking it until the *next* run's heal step cleaned up after it).
-          timeout 300 docker run --rm -v "$GITHUB_WORKSPACE":/w alpine:3 sh -c "find /w ! -user $(id -u) -exec chown $(id -u):$(id -g) {} +" || true
 
       - name: Deploy to Netlify
         if: ${{ inputs.deploy_to_netlify }}
@@ -318,3 +304,7 @@ jobs:
           name: jekyll-build
           path: ${{ inputs.build_dir }}
           retention-days: 7
+      - name: Give the workspace back to the runner user (after Netlify deploy)
+        if: ${{ always() }}
+        uses: BrightSoftwares/blogpost-tools/heal-workspace@main
+        continue-on-error: true

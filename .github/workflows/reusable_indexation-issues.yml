@@ -102,6 +102,9 @@ jobs:
       success: ${{ steps.run-analysis.outputs.success }}
     
     steps:
+      - name: Heal workspace ownership (root-owned files left by docker steps of earlier runs)
+        uses: BrightSoftwares/blogpost-tools/heal-workspace@main
+        continue-on-error: true
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
@@ -220,4 +223,8 @@ jobs:
   #     skip_if_no_changes: true
   #     create_summary: true
   #     # name: Indexation Issues Analyzer and Fixer
+      - name: Give the workspace back to the runner user (root-owned files left by docker steps)
+        if: ${{ always() }}
+        uses: BrightSoftwares/blogpost-tools/heal-workspace@main
+        continue-on-error: true
 
