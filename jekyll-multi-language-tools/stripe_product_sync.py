@@ -122,7 +122,35 @@ def update_product_file(file_path: Path, new_price_id: str) -> None:
     print(f"   Updated file: {file_path.name}")
 
 
-def sync_products(products_dir: Path, stripe_key: str, dry_run: bool = False) -> Dict[str, str]:
+def update_data_file(data_file: Path, sku: str, new_price_id: str) -> None:
+    """Patch one product's stripe_price_id inside the checkout function's JSON catalog
+    (e.g. _data/dolibarr_products.json), keyed by sku. dolibarr_products_to_jekyll.py (shop mode)
+    is this file's real generator and already copies forward any real price_id on every run - this
+    function exists so the Stripe sync alone (with no Dolibarr access, see reusable_stripe-sync.yml)
+    can keep the catalog in step too, for a site where the Dolibarr-side regeneration hasn't run
+    since the last sync. Only the matching sku's entry is touched; every other product's entry
+    (including ones this sync run skipped) is left as-is. Written via a temp file + os.replace so a
+    failure mid-write can never leave the checkout function's own require() reading a truncated or
+    empty catalog."""
+    if not data_file.exists():
+        print(f"   ⚠️  --data-file {data_file} not found, skipping checkout data update for {sku}")
+        return
+    with open(data_file, 'r', encoding='utf-8') as f:
+        catalog = json.load(f)
+    products = catalog.setdefault('products', {})
+    if sku not in products:
+        print(f"   ⚠️  sku {sku} not present in {data_file}, skipping checkout data update")
+        return
+    products[sku]['stripe_price_id'] = new_price_id
+    tmp_path = data_file.with_suffix(data_file.suffix + '.tmp')
+    with open(tmp_path, 'w', encoding='utf-8') as f:
+        json.dump({'products': dict(sorted(products.items()))}, f, ensure_ascii=False, indent=1, sort_keys=True)
+        f.write('\n')
+    os.replace(tmp_path, data_file)
+    print(f"   Updated checkout data: {data_file.name} [{sku}]")
+
+
+def sync_products(products_dir: Path, stripe_key: str, dry_run: bool = False, data_file: Path | None = None) -> Dict[str, str]:
     """Sync all products to Stripe and update files."""
     results = {}
 
@@ -130,7 +158,8 @@ def sync_products(products_dir: Path, stripe_key: str, dry_run: bool = False) ->
     product_files = list(products_dir.glob('**/*.md'))
 
     print(f"\nFound {len(product_files)} product files")
-    print(f"Stripe API Key: {stripe_key[:20]}...")
+    key_mode = 'LIVE' if stripe_key.startswith('sk_live_') else 'TEST' if stripe_key.startswith('sk_test_') else 'UNKNOWN'
+    print(f"Stripe API Key mode: {key_mode}")  # never print any part of the key itself - a prefix is not masked by GitHub's log redaction
 
     if dry_run:
         print("\n⚠️  DRY RUN MODE - No changes will be made to Stripe\n")
@@ -148,7 +177,7 @@ def sync_products(products_dir: Path, stripe_key: str, dry_run: bool = False) ->
         title = data.get('title', 'Untitled')
         price = data.get('price', '$0')
         lang = data.get('lang', 'en')
-        ref = data.get('ref', '')
+        sku = data.get('sku', '') or data.get('ref', '')
         stripe_price_id = data.get('stripe_price_id', '')
 
         # Skip if already has real Stripe ID
@@ -190,6 +219,8 @@ def sync_products(products_dir: Path, stripe_key: str, dry_run: bool = False) ->
 
             # Update file
             update_product_file(file_path, price_id)
+            if data_file and sku:
+                update_data_file(data_file, sku, price_id)
 
             results[str(file_path)] = price_id
 
@@ -205,10 +236,13 @@ def main():
     parser.add_argument('--products-dir', required=True, help='Path to _products directory')
     parser.add_argument('--stripe-key', required=True, help='Stripe secret key (sk_test_... or sk_live_...)')
     parser.add_argument('--dry-run', action='store_true', help='Show what would be done without making changes')
+    parser.add_argument('--data-file', help='Checkout function JSON catalog to patch in step with each real price_id '
+                                             '(e.g. _data/dolibarr_products.json). Optional - omit for sites with no shop checkout function.')
 
     args = parser.parse_args()
 
     products_dir = Path(args.products_dir)
+    data_file = Path(args.data_file) if args.data_file else None
 
     if not products_dir.exists():
         print(f"Error: Products directory not found: {products_dir}")
@@ -218,7 +252,7 @@ def main():
     print("Stripe Product Sync")
     print("=" * 60)
 
-    results = sync_products(products_dir, args.stripe_key, args.dry_run)
+    results = sync_products(products_dir, args.stripe_key, args.dry_run, data_file)
 
     print("\n" + "=" * 60)
     print(f"✅ Sync Complete: {len(results)} products synced")
