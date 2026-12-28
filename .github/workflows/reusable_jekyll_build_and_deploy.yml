@@ -288,7 +288,10 @@ jobs:
           # _site and vendor/ in the persistent self-hosted workspace; the next run's
           # actions/checkout then fails with EACCES.
           # only touch files that are not already ours (a blanket chown -R on a 40k-file workspace took 45+ min)
-          timeout 300 docker run --rm -v "$GITHUB_WORKSPACE":/w alpine:3 sh -c "find /w ! -uid $(id -u) -exec chown $(id -u):$(id -g) {} +" || true
+          # alpine's find is BusyBox: it has no -uid (numeric) predicate, only -user NAME/ID (same bug as the
+          # "Heal workspace ownership" step above - this one was missed in that fix and failed silently every run,
+          # continue-on-error + `|| true` masking it until the *next* run's heal step cleaned up after it).
+          timeout 300 docker run --rm -v "$GITHUB_WORKSPACE":/w alpine:3 sh -c "find /w ! -user $(id -u) -exec chown $(id -u):$(id -g) {} +" || true
 
       - name: Deploy to Netlify
         if: ${{ inputs.deploy_to_netlify }}
