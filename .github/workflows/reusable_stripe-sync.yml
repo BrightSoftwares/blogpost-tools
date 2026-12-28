@@ -21,6 +21,11 @@ on:
         required: false
         type: boolean
         default: false
+      data_file:
+        description: 'Checkout function JSON catalog to patch with each real price_id, relative to the calling repo (e.g. _data/dolibarr_products.json). Leave empty for sites with no shop checkout function.'
+        required: false
+        type: string
+        default: ''
       runs_on:
         description: 'Runner label'
         required: false
@@ -64,19 +69,24 @@ jobs:
           STRIPE_SECRET_KEY: ${{ secrets.STRIPE_SECRET_KEY }}
           DRY: ${{ inputs.dry_run }}
           DIR: ${{ inputs.products_dir }}
+          DATA_FILE: ${{ inputs.data_file }}
         run: |
           args=(--products-dir "$DIR" --stripe-key "$STRIPE_SECRET_KEY")
           if [ "$DRY" = "true" ]; then args+=(--dry-run); fi
+          if [ -n "$DATA_FILE" ]; then args+=(--data-file "$DATA_FILE"); fi
           python3 .bpt-tools/jekyll-multi-language-tools/stripe_product_sync.py "${args[@]}" | tee sync.log
           { echo "### Stripe sync"; echo "dry_run: $DRY"; echo '```'; tail -40 sync.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Commit the real price IDs
         if: ${{ !inputs.dry_run }}
         env:
           DIR: ${{ inputs.products_dir }}
+          DATA_FILE: ${{ inputs.data_file }}
         run: |
-          if git diff --quiet -- "$DIR"; then echo "No product file changed."; exit 0; fi
+          paths=("$DIR")
+          if [ -n "$DATA_FILE" ]; then paths+=("$DATA_FILE"); fi
+          if git diff --quiet -- "${paths[@]}"; then echo "No product file changed."; exit 0; fi
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add "$DIR"
+          git add "${paths[@]}"
           git commit -m "feat(shop): real Stripe price IDs from reusable stripe sync"
           git push
