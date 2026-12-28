@@ -1,0 +1,31 @@
+name: 'Heal workspace ownership'
+description: >
+  Give files owned by another user (almost always root, left behind by a Docker-based
+  action such as jekyll-action, htmlproofer or any blogpost-tools container action) back
+  to the runner user. Run it as the FIRST step of a job, before actions/checkout, so the
+  checkout's own cleanup does not fail with "EACCES: permission denied" on a persistent
+  self-hosted workspace. Never fails the job. Does nothing on GitHub-hosted runners.
+
+runs:
+  using: composite
+  steps:
+    - name: Heal workspace ownership
+      shell: bash
+      run: |
+        if [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ]; then echo "GitHub-hosted runner, fresh workspace."; exit 0; fi
+        # Cheap check first (no Docker): is anything in the workspace not owned by us?
+        ws="${GITHUB_WORKSPACE:-}"
+        if [ -z "$ws" ] || [ ! -d "$ws" ]; then echo "No workspace yet, nothing to heal."; exit 0; fi
+        uid="$(id -u)"; gid="$(id -g)"
+        stray="$(find "$ws" ! -user "$uid" -print -quit 2>/dev/null || true)"
+        if [ -z "$stray" ]; then echo "Workspace already owned by uid $uid, nothing to heal."; exit 0; fi
+        echo "Found a file not owned by uid $uid (e.g. $stray), handing the workspace back."
+        # Only touch files that are not already ours: a blanket chown -R on a 40k-file workspace
+        # took 45+ min. alpine's find is BusyBox: it has NO -uid predicate (only -user NAME|ID);
+        # using -uid fails with "find: unrecognized: -uid" and, hidden by `|| true`, heals nothing.
+        timeout 300 docker run --rm -e UID_="$uid" -e GID_="$gid" -v "$ws":/w alpine:3 \
+          sh -c 'find /w ! -user "$UID_" -exec chown "$UID_:$GID_" {} +' \
+          || echo "::warning::Could not heal workspace ownership (docker unavailable or timed out); checkout may fail with EACCES."
+        left="$(find "$ws" ! -user "$uid" -print -quit 2>/dev/null || true)"
+        if [ -n "$left" ]; then echo "::warning::Still not owned by uid $uid after healing: $left"; fi
+        exit 0

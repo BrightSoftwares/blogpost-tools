@@ -161,6 +161,8 @@ jobs:
       # intentional failure point is the last step, "Fail on critical
       # issues", which fails the job ONLY on the accumulated critical count.
       # -----------------------------------------------------------------
+      - name: Heal workspace ownership (root-owned files left by docker steps of earlier runs)
+        uses: BrightSoftwares/blogpost-tools/heal-workspace@main
       - uses: actions/checkout@v7
         with:
           submodules: false

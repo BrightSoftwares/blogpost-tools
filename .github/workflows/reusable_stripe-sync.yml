@@ -43,6 +43,8 @@ jobs:
     runs-on: ${{ inputs.runs_on }}
     timeout-minutes: 20
     steps:
+      - name: Heal workspace ownership (root-owned files left by docker steps of earlier runs)
+        uses: BrightSoftwares/blogpost-tools/heal-workspace@main
       - name: Checkout site
         uses: actions/checkout@v4
       - name: Checkout sync tool

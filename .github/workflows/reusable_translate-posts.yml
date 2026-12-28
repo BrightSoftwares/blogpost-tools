@@ -56,6 +56,8 @@ jobs:
       cancel-in-progress: true
 
     steps:
+      - name: Heal workspace ownership (root-owned files left by docker steps of earlier runs)
+        uses: BrightSoftwares/blogpost-tools/heal-workspace@main
       - uses: actions/checkout@v4
 
       - name: Translate posts

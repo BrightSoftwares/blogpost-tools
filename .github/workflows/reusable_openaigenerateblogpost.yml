@@ -128,6 +128,8 @@ jobs:
     timeout-minutes: 45
 
     steps:
+      - name: Heal workspace ownership (root-owned files left by docker steps of earlier runs)
+        uses: BrightSoftwares/blogpost-tools/heal-workspace@main
       - uses: actions/checkout@v4
 
       - name: Upload post title as post ideas - channel ${{ inputs.upload2spreadsheet4postidea_channel }}

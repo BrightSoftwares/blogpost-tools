@@ -186,6 +186,8 @@ jobs:
     #runs-on: ubuntu-latest
     #runs-on: ${{ (github.event.inputs.force_run_on_github == 'true' && 'ubuntu-latest') || needs.check-runner.outputs.runner-label }}
     steps:
+      - name: Heal workspace ownership (root-owned files left by docker steps of earlier runs)
+        uses: BrightSoftwares/blogpost-tools/heal-workspace@main
       - uses: actions/checkout@v2
       ## (1) Find blog post ideas
       # rss, keywords, yt_finder

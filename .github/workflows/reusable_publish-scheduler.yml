@@ -78,6 +78,8 @@ jobs:
       match_count: ${{ steps.scan.outputs.match_count }}
 
     steps:
+      - name: Heal workspace ownership (root-owned files left by docker steps of earlier runs)
+        uses: BrightSoftwares/blogpost-tools/heal-workspace@main
       - uses: actions/checkout@v4
 
       - name: Scan posts for today's date

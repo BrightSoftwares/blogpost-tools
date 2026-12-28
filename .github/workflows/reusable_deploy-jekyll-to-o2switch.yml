@@ -150,6 +150,8 @@ jobs:
       deployed_url: ${{ steps.set-result.outputs.url }}
 
     steps:
+      - name: Heal workspace ownership (root-owned files left by docker steps of earlier runs)
+        uses: BrightSoftwares/blogpost-tools/heal-workspace@main
       - name: Checkout repository
         uses: actions/checkout@v4
 

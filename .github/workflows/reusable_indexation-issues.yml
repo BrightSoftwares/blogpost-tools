@@ -102,6 +102,8 @@ jobs:
       success: ${{ steps.run-analysis.outputs.success }}
     
     steps:
+      - name: Heal workspace ownership (root-owned files left by docker steps of earlier runs)
+        uses: BrightSoftwares/blogpost-tools/heal-workspace@main
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
