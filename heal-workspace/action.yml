@@ -4,7 +4,7 @@ description: >
   action such as jekyll-action, htmlproofer or any blogpost-tools container action) back
   to the runner user. Run it as the FIRST step of a job, before actions/checkout, so the
   checkout's own cleanup does not fail with "EACCES: permission denied" on a persistent
-  self-hosted workspace. Never fails the job (callers add continue-on-error for the action download itself). Does nothing on GitHub-hosted runners.
+  self-hosted workspace. Never fails the job (callers add continue-on-error for step failures; a missing or renamed action still fails the job at set-up, so keep the path stable). Does nothing on GitHub-hosted runners.
 
 runs:
   using: composite
@@ -26,7 +26,7 @@ runs:
         name="heal-${GITHUB_RUN_ID:-0}-${GITHUB_JOB:-job}-$$"
         timeout 300 docker run --rm --name "$name" -e UID_="$uid" -e GID_="$gid" -v "$ws":/w alpine:3 \
           sh -c 'find /w ! -user "$UID_" -exec chown -h "$UID_:$GID_" {} +' \
-          || { rc=$?; [ "$rc" = 124 ] && docker rm -f "$name" >/dev/null 2>&1; echo "::warning::Workspace heal incomplete (rc=$rc: docker unavailable, timed out, or a dangling link); checkout may fail with EACCES."; }
+          || { rc=$?; if [ "$rc" = 124 ]; then docker rm -f "$name" >/dev/null 2>&1 || true; fi; echo "::warning::Workspace heal incomplete (rc=$rc: docker unavailable, timed out, or a dangling link); checkout may fail with EACCES."; }
         left="$(find "$ws" ! -user "$uid" -print -quit 2>/dev/null || true)"
         if [ -n "$left" ]; then echo "::warning::Still not owned by uid $uid after healing: $left"; fi
         exit 0

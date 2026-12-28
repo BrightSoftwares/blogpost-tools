@@ -304,3 +304,7 @@ jobs:
           name: jekyll-build
           path: ${{ inputs.build_dir }}
           retention-days: 7
+      - name: Give the workspace back to the runner user (after Netlify deploy)
+        if: ${{ always() }}
+        uses: BrightSoftwares/blogpost-tools/heal-workspace@main
+        continue-on-error: true
